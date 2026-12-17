@@ -101,6 +101,15 @@ fn refund_proposal_stake(env: &Env, proposal_id: u64, author: &Address) -> Resul
     Ok(())
 }
 
+/// Earliest timestamp at which `proposal` may execute: creation time plus the
+/// timelock delay fixed when it was proposed. Later `set_timelock_delay` calls
+/// never move it, because `expires_at` is stored at creation.
+fn proposal_eta(proposal: &storage::Proposal) -> u64 {
+    proposal
+        .expires_at
+        .saturating_sub(proposal.execution_window_secs)
+}
+
 fn cast_ballot(
     env: Env,
     voter: Address,
@@ -1063,6 +1072,22 @@ impl DripGovernor {
         storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)
     }
 
+    /// Read-only: earliest ledger timestamp at which `proposal_id` may execute.
+    ///
+    /// `execute_proposal` requires `env.ledger().timestamp() >= proposal_eta`.
+    pub fn proposal_eta(env: Env, proposal_id: u64) -> Result<u64, Error> {
+        let proposal = storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
+        Ok(proposal_eta(&proposal))
+    }
+
+    /// Read-only: whether `voter` already holds a vote receipt for `proposal_id`.
+    ///
+    /// Every ballot type (for, against, abstain) writes the same receipt, so a
+    /// `true` here means any further `cast_vote*` call fails with `AlreadyVoted`.
+    pub fn has_voted(env: Env, proposal_id: u64, voter: Address) -> bool {
+        storage::has_voted(&env, proposal_id, &voter)
+    }
+
     /// Execute a proposal that has passed voting.
     ///
     /// Fails with `TimelockNotMet` if the proposal has not elapsed MIN_EXECUTION_DELAY.
@@ -1087,11 +1112,7 @@ impl DripGovernor {
         if now > proposal.expires_at {
             return Err(Error::ProposalExpired);
         }
-        if now
-            < proposal
-                .expires_at
-                .saturating_sub(proposal.execution_window_secs)
-        {
+        if now < proposal_eta(&proposal) {
             return Err(Error::TimelockNotMet);
         }
 

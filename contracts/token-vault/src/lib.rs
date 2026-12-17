@@ -1153,6 +1153,20 @@ impl TokenVault {
         token::Client::new(&env, &token).balance(&env.current_contract_address())
     }
 
+    /// Read-only solvency check for one token.
+    ///
+    /// Returns `(actual_balance, required_balance)`: what the vault holds of
+    /// `token` right now, and the sum of every tracked account balance it
+    /// owes for that token (the same liability `emergency_sweep` protects).
+    /// The vault is solvent for `token` when `actual_balance >= required_balance`.
+    /// Fees taken by `deposit_with_fee` never enter the vault, so they add
+    /// nothing to the requirement. Tokens moved out by `sweep_to_strategy`
+    /// are not counted in `actual_balance`; see `strategy_swept`.
+    pub fn check_solvency(env: Env, token: Address) -> (i128, i128) {
+        let actual = token::Client::new(&env, &token).balance(&env.current_contract_address());
+        (actual, tracked_liability_for_token(&env, &token))
+    }
+
     /// Sets the maximum deposit limit for a specific token (Issue #724).
     pub fn set_token_max_limit(
         env: Env,
