@@ -5,6 +5,9 @@ use drip_common::is_zero_address;
 use crate::storage::DataKey;
 use crate::Error;
 
+/// Maximum quorum threshold in basis points (10,000 = 100%).
+pub const MAX_QUORUM_BPS: u32 = 10_000;
+
 /// Minimum voting period: 17280 ledgers (~1 day on Soroban) (Issue #772).
 /// Prevents flash-loan voting attacks and allows DAO participants time to react.
 pub const MIN_VOTING_PERIOD_LEDGERS: u32 = 17280;
@@ -13,6 +16,12 @@ pub const MIN_VOTING_PERIOD_LEDGERS: u32 = 17280;
 /// Bounds how long a proposal can stay open, so governance cannot stall.
 #[allow(dead_code)]
 pub const MAX_VOTING_PERIOD_LEDGERS: u32 = 241_920;
+
+/// Minimum timelock delay between proposal creation and execution: 1 hour.
+pub const MIN_TIMELOCK_DELAY_SECS: u64 = 3_600;
+
+/// Maximum timelock delay between proposal creation and execution: 30 days.
+pub const MAX_TIMELOCK_DELAY_SECS: u64 = 2_592_000;
 
 /// Default timelock delay between proposal creation and execution: 48 hours (Issue #967).
 pub const DEFAULT_TIMELOCK_DELAY_SECS: u64 = 172_800;
@@ -94,22 +103,39 @@ pub fn set_voting_period(env: &Env, voting_period_ledgers: u32) -> Result<(), Er
     Ok(())
 }
 
-/// #1012: Validate quorum percentage boundaries during governance initialization.
-/// Quorum must be in [0, 10_000] (0% to 100%) and voting period must be
-/// at least MIN_VOTING_PERIOD_LEDGERS. Rejects unworkable configs like
-/// >100% quorum or a 0-ledger voting period.
+/// #1012 / #1085: Validate quorum percentage and voting period boundaries.
+/// Quorum must be in [0, MAX_QUORUM_BPS] (0% to 100%) and voting period must be
+/// within MIN_VOTING_PERIOD_LEDGERS..=MAX_VOTING_PERIOD_LEDGERS.
 #[allow(dead_code)]
 pub fn validate_config_bounds(
     min_quorum_bps: u32,
     voting_period_ledgers: u32,
 ) -> Result<(), Error> {
-    if min_quorum_bps > 10_000 {
+    if min_quorum_bps > MAX_QUORUM_BPS {
         return Err(Error::InvalidParam);
     }
-    if voting_period_ledgers < MIN_VOTING_PERIOD_LEDGERS {
+    if !(MIN_VOTING_PERIOD_LEDGERS..=MAX_VOTING_PERIOD_LEDGERS).contains(&voting_period_ledgers) {
         return Err(Error::InvalidParam);
     }
     Ok(())
+}
+
+/// Validate that the timelock delay lies within sensible min/max bounds.
+pub fn validate_timelock_delay(timelock_delay_secs: u64) -> Result<(), Error> {
+    if !(MIN_TIMELOCK_DELAY_SECS..=MAX_TIMELOCK_DELAY_SECS).contains(&timelock_delay_secs) {
+        return Err(Error::InvalidParam);
+    }
+    Ok(())
+}
+
+impl GovernorConfig {
+    /// Validate quorum bps, voting period, and timelock bounds on this configuration.
+    #[allow(dead_code)]
+    pub fn validate(&self) -> Result<(), Error> {
+        validate_config_bounds(self.min_quorum_bps, self.voting_period_ledgers)?;
+        validate_timelock_delay(self.timelock_delay_secs)?;
+        Ok(())
+    }
 }
 
 /// #1012: Validate and set the quorum threshold.
@@ -131,13 +157,15 @@ pub fn get_voting_period(env: &Env) -> u32 {
         .unwrap_or(MIN_VOTING_PERIOD_LEDGERS)
 }
 
-/// Store the timelock delay in seconds (Issue #967).
+/// Validate and store the timelock delay in seconds (Issue #967, #1085).
 ///
-/// Authority is checked by the caller; this only writes the value.
-pub fn set_timelock_delay(env: &Env, timelock_delay_secs: u64) {
+/// Authority is checked by the caller; this validates bounds and writes the value.
+pub fn set_timelock_delay(env: &Env, timelock_delay_secs: u64) -> Result<(), Error> {
+    validate_timelock_delay(timelock_delay_secs)?;
     env.storage()
         .instance()
         .set(&DataKey::TimelockDelaySecs, &timelock_delay_secs);
+    Ok(())
 }
 
 /// Validate and store a proposal token stake threshold.
