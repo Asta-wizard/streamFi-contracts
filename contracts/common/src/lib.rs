@@ -170,3 +170,17 @@ pub fn validate_non_contract_address(
 ) -> bool {
     *addr != env.current_contract_address()
 }
+
+/// Basis-points denominator (100% == 10_000) for shared checked math (#1114).
+pub const SHARED_BPS_DENOMINATOR: i128 = 10_000;
+
+/// Checked basis-point multiplication `(amount * bps) / 10_000` returning `None`
+/// on overflow or negative inputs (#1114).
+pub fn checked_bps_mul(amount: i128, bps: u32) -> Option<i128> {
+    if amount < 0 {
+        return None;
+    }
+    amount
+        .checked_mul(i128::from(bps))?
+        .checked_div(SHARED_BPS_DENOMINATOR)
+}

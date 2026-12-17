@@ -561,3 +561,8 @@ mod check_and_bump_ttl_tests {
         run_check(&env, &contract, 5_000, 4_999);
     }
 }
+
+/// Unified Soroban persistent, temporary, and instance TTL threshold constants (#1113).
+pub const UNIFIED_INSTANCE_TTL_THRESHOLD: u32 = 17_280;
+pub const UNIFIED_PERSISTENT_TTL_THRESHOLD: u32 = 518_400;
+pub const UNIFIED_TEMPORARY_TTL_THRESHOLD: u32 = 17_280;

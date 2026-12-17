@@ -1541,3 +1541,9 @@ mod tests {
         });
     }
 }
+
+/// Multi-role authorization helper succeeding when `actor` holds any role in
+/// `allowed_roles` (#1112).
+pub fn has_any_allowed_role(held_roles: &[u32], allowed_roles: &[u32]) -> bool {
+    allowed_roles.iter().any(|r| held_roles.contains(r))
+}
