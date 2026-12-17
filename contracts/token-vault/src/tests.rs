@@ -2550,6 +2550,154 @@ fn vault_balance_reconciliation_emergency_drain_consistency() {
     assert_eq!(s.token.balance(&recipient), 100);
 }
 
+// ── Solvency view and multi-token isolation ─────────────────────────────────
+
+/// Registers a second SAC token, approves it in the vault and mints `amount`
+/// to each of `holders`.
+fn second_token(s: &Setup, holders: &[&Address], amount: i128) -> token::Client<'static> {
+    let admin = Address::generate(&s.env);
+    let addr = s.env.register_stellar_asset_contract_v2(admin).address();
+    let minter = token::StellarAssetClient::new(&s.env, &addr);
+    for holder in holders {
+        minter.mint(holder, &amount);
+    }
+    s.client.approve_token(&s.owner, &addr, &true);
+    let env: &'static Env = std::boxed::Box::leak(std::boxed::Box::new(s.env.clone()));
+    token::Client::new(env, &addr)
+}
+
+#[test]
+fn check_solvency_reports_balance_and_tracked_liabilities() {
+    let s = Setup::new(1_000_000);
+    assert_eq!(s.client.check_solvency(&s.token.address), (0, 0));
+
+    s.client.deposit_token(&s.owner, &s.token.address, &400);
+    assert_eq!(s.client.check_solvency(&s.token.address), (400, 400));
+
+    // A direct transfer raises the balance but not the requirement: surplus.
+    s.token.transfer(&s.user, &s.client.address, &50);
+    let (actual, required) = s.client.check_solvency(&s.token.address);
+    assert_eq!((actual, required), (450, 400));
+    assert!(actual >= required);
+
+    // Withdrawals lower both sides together.
+    let to = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &to, &150);
+    assert_eq!(s.client.check_solvency(&s.token.address), (300, 250));
+}
+
+#[test]
+fn check_solvency_flags_a_shortfall() {
+    let s = Setup::new(1_000_000);
+    s.client.deposit_token(&s.owner, &s.token.address, &500);
+
+    // Simulate tokens leaving the vault without the books being updated.
+    let drain = Address::generate(&s.env);
+    s.env.as_contract(&s.client.address, || {
+        token::Client::new(&s.env, &s.token.address).transfer(&s.client.address, &drain, &200);
+    });
+
+    let (actual, required) = s.client.check_solvency(&s.token.address);
+    assert_eq!((actual, required), (300, 500));
+    assert!(actual < required);
+}
+
+#[test]
+fn check_solvency_is_read_only() {
+    let s = Setup::new(1_000_000);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    let events_before = s.env.events().all().len();
+    s.client.check_solvency(&s.token.address);
+    assert_eq!(s.env.events().all().len(), events_before);
+    assert_eq!(s.client.token_vault_balance(&s.token.address), 100);
+    assert_eq!(
+        s.client
+            .get_token_account_balance(&s.token.address, &s.owner),
+        100
+    );
+}
+
+#[test]
+fn multi_token_balances_stay_isolated_across_interleaved_operations() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &10_000);
+    let b = second_token(&s, &[&s.owner, &operator], 10_000);
+    let a = &s.token;
+    let to = Address::generate(&s.env);
+
+    // Interleave deposits and releases across both tokens and both accounts.
+    s.client.deposit_token(&s.owner, &a.address, &300);
+    s.client.deposit_token(&s.owner, &b.address, &700);
+    s.client.deposit_token(&operator, &b.address, &200);
+    s.client.withdraw_token(&s.owner, &a.address, &to, &100);
+    s.client.deposit_token(&operator, &a.address, &50);
+    s.client.withdraw_token(&operator, &b.address, &to, &150);
+    s.client.deposit_token(&s.owner, &a.address, &25);
+
+    // Token A: owner 300 - 100 + 25 = 225, operator 50.
+    assert_eq!(
+        s.client.get_token_account_balance(&a.address, &s.owner),
+        225
+    );
+    assert_eq!(
+        s.client.get_token_account_balance(&a.address, &operator),
+        50
+    );
+    assert_eq!(
+        s.client.get_depositor_token_balance(&s.owner, &a.address),
+        225
+    );
+    assert_eq!(s.client.token_vault_balance(&a.address), 275);
+    assert_eq!(s.client.check_solvency(&a.address), (275, 275));
+
+    // Token B: owner 700, operator 200 - 150 = 50.
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &s.owner),
+        700
+    );
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &operator),
+        50
+    );
+    assert_eq!(
+        s.client.get_depositor_token_balance(&operator, &b.address),
+        50
+    );
+    assert_eq!(s.client.token_vault_balance(&b.address), 750);
+    assert_eq!(s.client.check_solvency(&b.address), (750, 750));
+
+    // The recipient got exactly the released amounts of each token.
+    assert_eq!(a.balance(&to), 100);
+    assert_eq!(b.balance(&to), 150);
+}
+
+#[test]
+fn releasing_one_token_never_touches_another_tokens_books() {
+    let s = Setup::new(1_000_000);
+    let b = second_token(&s, &[&s.owner], 10_000);
+    let a = &s.token;
+    s.client.deposit_token(&s.owner, &a.address, &500);
+    s.client.deposit_token(&s.owner, &b.address, &500);
+
+    let to = Address::generate(&s.env);
+    s.client.withdraw_token(&s.owner, &a.address, &to, &500);
+
+    assert_eq!(s.client.get_token_account_balance(&a.address, &s.owner), 0);
+    assert_eq!(s.client.check_solvency(&a.address), (0, 0));
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &s.owner),
+        500
+    );
+    assert_eq!(s.client.check_solvency(&b.address), (500, 500));
+
+    // A surplus in one token is not usable as backing for the other.
+    a.transfer(&s.owner, &s.client.address, &1_000);
+    assert_eq!(s.client.check_solvency(&a.address), (1_000, 0));
+    assert_eq!(s.client.check_solvency(&b.address), (500, 500));
 #[test]
 fn protocol_fee_balance_is_isolated_from_user_reserves() {
     let s = Setup::new(1_000_000);

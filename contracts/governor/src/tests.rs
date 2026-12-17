@@ -938,6 +938,104 @@ fn legacy_proposals_keep_a_bounded_execution_window() {
     );
 }
 
+// ── One vote per voter per proposal, timelock ETA ──────────────────────────
+
+fn governor_with_proposal(env: &Env) -> (DripGovernorClient<'_>, Address, u64) {
+    let authority = Address::generate(env);
+    let contract_id = env.register_contract(None, DripGovernor);
+    let client = DripGovernorClient::new(env, &contract_id);
+    client.initialize(&authority, &Address::generate(env), &Address::generate(env));
+    configure_proposal_stake(env, &client, &authority);
+    let proposal_id = client.propose(&authority, &3_600);
+    (client, authority, proposal_id)
+}
+
+#[test]
+fn every_ballot_type_shares_one_receipt_per_voter() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, proposal_id) = governor_with_proposal(&env);
+    let voter = Address::generate(&env);
+
+    assert!(!client.has_voted(&proposal_id, &voter));
+    client.cast_vote(&voter, &proposal_id, &true);
+    assert!(client.has_voted(&proposal_id, &voter));
+
+    // Switching side, abstaining or adding a rationale is still a second vote.
+    assert_eq!(
+        client.try_cast_vote(&voter, &proposal_id, &false),
+        Err(Ok(Error::AlreadyVoted))
+    );
+    assert_eq!(
+        client.try_cast_abstain_vote(&voter, &proposal_id),
+        Err(Ok(Error::AlreadyVoted))
+    );
+    assert_eq!(
+        client.try_cast_vote_with_rationale(&voter, &proposal_id, &true, &None),
+        Err(Ok(Error::AlreadyVoted))
+    );
+
+    let proposal = client.get_proposal(&proposal_id);
+    assert_eq!((proposal.for_votes, proposal.against_votes), (1, 0));
+    assert_eq!(client.get_proposal_snapshot(&proposal_id).for_votes, 1);
+}
+
+#[test]
+fn abstain_first_also_blocks_a_later_vote() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, proposal_id) = governor_with_proposal(&env);
+    let voter = Address::generate(&env);
+
+    client.cast_abstain_vote(&voter, &proposal_id);
+    assert_eq!(
+        client.try_cast_vote(&voter, &proposal_id, &true),
+        Err(Ok(Error::AlreadyVoted))
+    );
+    assert_eq!(client.get_proposal(&proposal_id).for_votes, 0);
+}
+
+#[test]
+fn a_receipt_is_scoped_to_one_proposal() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, authority, first) = governor_with_proposal(&env);
+    let second = client.propose(&authority, &3_600);
+    let voter = Address::generate(&env);
+
+    client.cast_vote(&voter, &first, &true);
+    assert!(!client.has_voted(&second, &voter));
+    client.cast_vote(&voter, &second, &false);
+    assert!(client.has_voted(&second, &voter));
+    assert_eq!(client.get_proposal(&second).against_votes, 1);
+}
+
+#[test]
+fn execute_is_allowed_exactly_at_eta_and_not_before() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, authority, proposal_id) = governor_with_proposal(&env);
+    let created_at = client.get_proposal(&proposal_id).created_at;
+    let eta = client.proposal_eta(&proposal_id);
+    assert_eq!(
+        eta,
+        created_at
+            + client
+                .config()
+                .timelock_delay_secs
+                .max(DripGovernor::MIN_EXECUTION_DELAY)
+    );
+
+    env.ledger().set_timestamp(eta - 1);
+    assert_eq!(
+        client.try_execute_proposal(&authority, &proposal_id),
+        Err(Ok(Error::TimelockNotMet))
+    );
+    env.ledger().set_timestamp(eta);
+    client.execute_proposal(&authority, &proposal_id);
+    assert_eq!(
+        client.get_proposal(&proposal_id).status,
+        ProposalStatus::Executed
 #[test]
 fn cancel_proposal_allows_proposer_and_guardian_rejects_outsider() {
     let (env, admin, recipient, factory) = create_test_env();
@@ -1005,6 +1103,31 @@ fn config_validate_enforces_quorum_voting_period_and_timelock_bounds() {
 }
 
 #[test]
+fn changing_the_timelock_does_not_move_an_existing_eta() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, authority, proposal_id) = governor_with_proposal(&env);
+    let eta = client.proposal_eta(&proposal_id);
+
+    // Shortening the delay later must not let an open proposal run early.
+    client.set_timelock_delay(&authority, &0);
+    assert_eq!(client.proposal_eta(&proposal_id), eta);
+    env.ledger().set_timestamp(eta - 1);
+    assert_eq!(
+        client.try_execute_proposal(&authority, &proposal_id),
+        Err(Ok(Error::TimelockNotMet))
+    );
+}
+
+#[test]
+fn proposal_eta_of_unknown_proposal_is_not_found() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let (client, _, _) = governor_with_proposal(&env);
+    assert_eq!(
+        client.try_proposal_eta(&999),
+        Err(Ok(Error::ProposalNotFound))
+    );
 fn error_discriminants_for_voting_and_execution_preconditions_are_distinct() {
     let timelock = Error::TimelockNotElapsed as u32;
     let quorum = Error::QuorumNotMet as u32;
