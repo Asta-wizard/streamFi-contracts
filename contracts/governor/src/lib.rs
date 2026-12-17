@@ -177,7 +177,18 @@ fn cast_ballot(
     }
 
     if let Some(support) = support {
-        events::vote_cast(&env, &voter, proposal_id, support, rationale);
+        let abstain_votes = storage::get_abstain_votes(&env, proposal_id);
+        events::vote_cast(
+            &env,
+            &voter,
+            proposal_id,
+            support,
+            weight,
+            proposal.for_votes,
+            proposal.against_votes,
+            abstain_votes,
+            rationale,
+        );
     } else {
         events::vote_abstain_cast(&env, &voter, proposal_id);
     }
@@ -840,7 +851,7 @@ impl DripGovernor {
         assert_not_paused(&env)?;
         role::require_role_or_admin(&env, &caller, Role::Admin)?;
         let old_seconds = config::load(&env)?.timelock_delay_secs;
-        config::set_timelock_delay(&env, seconds);
+        config::set_timelock_delay(&env, seconds)?;
         events::set_timelock_delay(&env, &caller, old_seconds, seconds);
         Ok(())
     }
@@ -1120,22 +1131,32 @@ impl DripGovernor {
             execute_action(&env, &action)?;
         }
         refund_proposal_stake(&env, proposal_id, &proposal.author)?;
+        let abstain_votes = storage::get_abstain_votes(&env, proposal_id);
+        events::proposal_executed(
+            &env,
+            &executor,
+            proposal_id,
+            proposal.for_votes,
+            proposal.against_votes,
+            abstain_votes,
+        );
 
         Ok(())
     }
 
     /// Cancel a proposal before it is executed.
     ///
-    /// Only the proposal author may cancel, whether the proposal is still
-    /// pending or already active. Fails with `ProposalNotPending` if it has
-    /// already been executed or cancelled.
+    /// Either the original proposal author or a `SecurityGuardian` may cancel,
+    /// whether the proposal is still pending or already active. Fails with
+    /// `ProposalNotPending` if it has already been executed or cancelled.
     pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) -> Result<(), Error> {
+        caller.require_auth();
         ttl::bump(&env);
 
         let proposal: storage::Proposal =
             storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
 
-        if caller != proposal.author {
+        if caller != proposal.author && !role::has_role(&env, Role::SecurityGuardian, &caller) {
             return Err(Error::NotAuthorized);
         }
 
