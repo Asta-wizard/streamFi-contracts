@@ -2339,3 +2339,118 @@ fn vault_balance_reconciliation_emergency_drain_consistency() {
     assert_eq!(s.token.balance(&s.client.address), 300);
     assert_eq!(s.token.balance(&recipient), 100);
 }
+
+#[test]
+fn protocol_fee_balance_is_isolated_from_user_reserves() {
+    let s = Setup::new(1_000_000);
+    let treasury = Address::generate(&s.env);
+    let stream = Address::generate(&s.env);
+
+    s.client.authorize_stream(&s.owner, &stream);
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &500);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+    assert_eq!(s.client.protocol_fee_balance(&s.token.address), 0);
+
+    // Accrue 75 in protocol fees separately from the 500 user stream reserve.
+    let total_fees = s
+        .client
+        .accrue_protocol_fee(&stream, &s.token.address, &s.user, &75);
+    assert_eq!(total_fees, 75);
+    assert_eq!(s.client.protocol_fee_balance(&s.token.address), 75);
+
+    // Attempting to claim more than accrued fees fails and cannot touch user reserves.
+    assert_eq!(
+        s.client
+            .try_claim_protocol_fees(&s.owner, &s.token.address, &treasury, &76),
+        Err(Ok(Error::InsufficientVaultBalance))
+    );
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+
+    // Claiming 50 succeeds and leaves 25 in fees and 500 untouched in stream reserve.
+    let remaining_fees = s
+        .client
+        .claim_protocol_fees(&s.owner, &s.token.address, &treasury, &50);
+    assert_eq!(remaining_fees, 25);
+    assert_eq!(s.token.balance(&treasury), 50);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+}
+
+#[test]
+fn authorized_stream_allowlist_and_stream_reserves_enforced() {
+    let s = Setup::new(1_000_000);
+    let stream = Address::generate(&s.env);
+    let rogue_stream = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    assert!(!s.client.is_stream_authorized(&stream));
+    assert_eq!(
+        s.client
+            .try_reserve_for_stream(&rogue_stream, &s.token.address, &s.user, &100),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    s.client.authorize_stream(&s.owner, &stream);
+    assert!(s.client.is_stream_authorized(&stream));
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &300);
+
+    // Unregistered stream cannot withdraw.
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&rogue_stream, &s.token.address, &recipient, &100),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    // Authorized stream can withdraw up to its own reserve.
+    let rem = s
+        .client
+        .stream_withdraw(&stream, &s.token.address, &recipient, &120);
+    assert_eq!(rem, 180);
+    assert_eq!(s.token.balance(&recipient), 120);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 180);
+
+    // Revoking stream blocks subsequent withdrawals.
+    s.client.revoke_stream(&s.owner, &stream);
+    assert!(!s.client.is_stream_authorized(&stream));
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&stream, &s.token.address, &recipient, &10),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn reentrancy_lock_blocks_nested_stream_withdraw_and_clears_after_transfer() {
+    let s = Setup::new(1_000_000);
+    let stream = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.client.authorize_stream(&s.owner, &stream);
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &200);
+
+    // Simulate an active reentrancy lock held in temporary storage.
+    s.env.as_contract(&s.client.address, || {
+        storage::set_reentrancy_lock(&s.env);
+    });
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&stream, &s.token.address, &recipient, &50),
+        Err(Ok(Error::ReentrancyDetected))
+    );
+
+    // Once released, withdrawal succeeds and leaves the lock cleared.
+    s.env.as_contract(&s.client.address, || {
+        storage::remove_reentrancy_lock(&s.env);
+    });
+    assert_eq!(
+        s.client
+            .stream_withdraw(&stream, &s.token.address, &recipient, &50),
+        150
+    );
+    let locked = s
+        .env
+        .as_contract(&s.client.address, || storage::is_reentrancy_locked(&s.env));
+    assert!(!locked);
+}
