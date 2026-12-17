@@ -1,3 +1,4 @@
+use crate::errors::Error;
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
 #[contracttype]
@@ -59,6 +60,18 @@ pub enum DataKey {
     ApprovedStrategy(Address),
     /// Running total of `token` swept into `strategy` (Issue #893).
     StrategySwept(Address, Address),
+    /// Cumulative protocol fees accrued per token, tracked separately from user reserves (#1075).
+    FeeBalance(Address),
+    /// Allowlist of verified stream contracts authorized to trigger vault withdrawals (#1072).
+    AuthorizedStream(Address),
+}
+
+/// Compact composite keys for per-stream vault reservation entries (#1074).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VaultKey {
+    /// Reserved balance keyed by `(stream_contract, token)`.
+    StreamReserve(Address, Address),
 }
 
 #[contracttype]
@@ -419,4 +432,118 @@ pub fn set_strategy_swept(env: &Env, token: &Address, strategy: &Address, total:
         &DataKey::StrategySwept(token.clone(), strategy.clone()),
         &total,
     );
+}
+
+/// Returns cumulative protocol fees accrued for `token` (#1075).
+pub fn get_fee_balance(env: &Env, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::FeeBalance(token.clone()))
+        .unwrap_or(0)
+}
+
+/// Checked increment of cumulative protocol fees accrued for `token` (#1075).
+pub fn increment_fee_balance(env: &Env, token: &Address, amount: i128) -> Result<i128, Error> {
+    if amount < 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let key = DataKey::FeeBalance(token.clone());
+    let current = get_fee_balance(env, token);
+    let next = current
+        .checked_add(amount)
+        .ok_or(Error::ArithmeticOverflow)?;
+    env.storage().persistent().set(&key, &next);
+    drip_common::ttl::bump_persistent(env, &key);
+    Ok(next)
+}
+
+/// Checked claim (decrement) of accrued protocol fees for `token` (#1075).
+/// Never touches user or stream reserves.
+pub fn claim_fee_balance(env: &Env, token: &Address, amount: i128) -> Result<i128, Error> {
+    if amount <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let key = DataKey::FeeBalance(token.clone());
+    let current = get_fee_balance(env, token);
+    if amount > current {
+        return Err(Error::InsufficientVaultBalance);
+    }
+    let remaining = current
+        .checked_sub(amount)
+        .ok_or(Error::ArithmeticOverflow)?;
+    env.storage().persistent().set(&key, &remaining);
+    drip_common::ttl::bump_persistent(env, &key);
+    Ok(remaining)
+}
+
+/// Returns the reserved balance for `(stream, token)` using compact `VaultKey::StreamReserve` (#1074).
+pub fn get_stream_reserve(env: &Env, stream: &Address, token: &Address) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&VaultKey::StreamReserve(stream.clone(), token.clone()))
+        .unwrap_or(0)
+}
+
+/// Writes the reserved balance for `(stream, token)` (#1074).
+pub fn set_stream_reserve(env: &Env, stream: &Address, token: &Address, amount: i128) {
+    let key = VaultKey::StreamReserve(stream.clone(), token.clone());
+    env.storage().persistent().set(&key, &amount);
+    drip_common::ttl::bump_persistent(env, &key);
+}
+
+/// Checked increment of a stream's reserved token balance (#1074).
+pub fn increment_stream_reserve(
+    env: &Env,
+    stream: &Address,
+    token: &Address,
+    delta: i128,
+) -> Result<i128, Error> {
+    if delta <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let current = get_stream_reserve(env, stream, token);
+    let next = current
+        .checked_add(delta)
+        .ok_or(Error::ArithmeticOverflow)?;
+    set_stream_reserve(env, stream, token, next);
+    Ok(next)
+}
+
+/// Checked decrement of a stream's reserved token balance (#1074).
+pub fn decrement_stream_reserve(
+    env: &Env,
+    stream: &Address,
+    token: &Address,
+    delta: i128,
+) -> Result<i128, Error> {
+    if delta <= 0 {
+        return Err(Error::InvalidAmount);
+    }
+    let current = get_stream_reserve(env, stream, token);
+    if delta > current {
+        return Err(Error::InsufficientVaultBalance);
+    }
+    let next = current
+        .checked_sub(delta)
+        .ok_or(Error::ArithmeticOverflow)?;
+    set_stream_reserve(env, stream, token, next);
+    Ok(next)
+}
+
+/// Returns `true` if `stream` is registered in the authorized-stream allowlist (#1072).
+pub fn is_stream_authorized(env: &Env, stream: &Address) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::AuthorizedStream(stream.clone()))
+        .unwrap_or(false)
+}
+
+/// Registers or revokes a stream contract in the authorized-stream allowlist (#1072).
+pub fn set_stream_authorized(env: &Env, stream: &Address, allowed: bool) {
+    let key = DataKey::AuthorizedStream(stream.clone());
+    if allowed {
+        env.storage().instance().set(&key, &true);
+    } else {
+        env.storage().instance().remove(&key);
+    }
 }

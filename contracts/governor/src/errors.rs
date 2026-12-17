@@ -47,4 +47,6 @@ pub enum Error {
     ProposalStakeNotConfigured = 21,
     /// Quorum not reached - insufficient turnout (distinct from ProposalDefeated).
     QuorumNotReached = 22,
+    /// Timelock delay has not yet elapsed for proposal execution.
+    TimelockNotElapsed = 23,
 }

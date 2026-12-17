@@ -98,6 +98,8 @@ pub struct VaultWithdrawal {
     pub previous_balance: i128,
     pub new_balance: i128,
     pub timestamp: u64,
+    /// Sum of tracked account reserves for `token` after the release.
+    pub new_total_reserved: i128,
 }
 
 /// Event data payload for a token-aware vault deposit (Issue #950).
@@ -108,18 +110,22 @@ pub struct VaultDeposit {
     pub from: Address,
     pub amount: i128,
     pub timestamp: u64,
+    /// Sum of tracked account reserves for `token` after the deposit, so
+    /// solvency monitors can compare it with the token balance directly.
+    pub new_total_reserved: i128,
 }
 
 /// Emitted by `deposit_token` after tokens are moved into the vault (Issue #950).
 ///
 /// Topics: `("VaultDeposit", from)`
-/// Data:   `VaultDeposit { token, from, amount, timestamp }`
+/// Data:   `VaultDeposit { token, from, amount, timestamp, new_total_reserved }`
 pub fn vault_deposit(env: &Env, from: &Address, token: &Address, amount: i128) {
     let payload = VaultDeposit {
         token: token.clone(),
         from: from.clone(),
         amount,
         timestamp: env.ledger().timestamp(),
+        new_total_reserved: crate::storage::tracked_liability_for_token(env, token),
     };
     env.events()
         .publish((Symbol::new(env, "VaultDeposit"), from.clone()), payload);
@@ -128,7 +134,8 @@ pub fn vault_deposit(env: &Env, from: &Address, token: &Address, amount: i128) {
 /// Emitted on withdrawal to publish balance before and after for off-chain accounting (Issue #758).
 ///
 /// Topics: `("VaultWithdrawal", caller, recipient)`
-/// Data:   `VaultWithdrawal { token, recipient, amount, previous_balance, new_balance, timestamp }`
+/// Data:   `VaultWithdrawal { token, recipient, amount, previous_balance, new_balance, timestamp,
+/// new_total_reserved }`
 pub fn vault_withdrawal(
     env: &Env,
     caller: &Address,
@@ -145,6 +152,7 @@ pub fn vault_withdrawal(
         previous_balance,
         new_balance,
         timestamp: env.ledger().timestamp(),
+        new_total_reserved: crate::storage::tracked_liability_for_token(env, token),
     };
     env.events().publish(
         (
