@@ -1948,6 +1948,7 @@ fn test_vault_withdrawal_event_includes_previous_and_new_balance() {
             previous_balance: 1_000,
             new_balance: 600,
             timestamp: s.env.ledger().timestamp(),
+            new_total_reserved: 600,
         }
     );
 }
@@ -1974,8 +1975,217 @@ fn deposit_token_emits_vault_deposit_event() {
             from: s.owner.clone(),
             amount: 250,
             timestamp: s.env.ledger().timestamp(),
+            new_total_reserved: 250,
         }
     );
+}
+
+#[test]
+fn vault_events_report_running_reserve_total_across_accounts() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+
+    s.client.deposit_token(&s.owner, &s.token.address, &300);
+    s.client.deposit_token(&operator, &s.token.address, &200);
+    let (_, _, data) = s.env.events().all().last().unwrap();
+    let deposit: events::VaultDeposit = data.try_into_val(&s.env).unwrap();
+    assert_eq!(deposit.amount, 200);
+    assert_eq!(deposit.new_total_reserved, 500);
+
+    let recipient = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &recipient, &50);
+    let (_, _, data) = s.env.events().all().last().unwrap();
+    let release: events::VaultWithdrawal = data.try_into_val(&s.env).unwrap();
+    assert_eq!(release.amount, 50);
+    assert_eq!(release.new_total_reserved, 450);
+    // Monitors can check solvency straight from the event.
+    assert!(release.new_balance >= release.new_total_reserved);
+}
+
+// ── Reserve TTL renewal on deposit and partial release ──────────────────────
+
+fn persistent_ttl(s: &Setup, key: &storage::DataKey) -> u32 {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    s.env.as_contract(&s.client.address, || {
+        s.env.storage().persistent().get_ttl(key)
+    })
+}
+
+fn age_past_renewal_threshold(s: &Setup) {
+    let step = drip_common::ttl::EXTEND_TTL_LEDGERS - drip_common::ttl::MIN_TTL_LEDGERS + 1;
+    s.env.ledger().with_mut(|l| l.sequence_number += step);
+}
+
+#[test]
+fn deposit_and_partial_release_renew_every_reserve_key_for_the_token() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    s.client
+        .set_token_max_limit(&s.owner, &s.token.address, &900_000);
+    s.client
+        .set_token_min_deposit(&s.owner, &s.token.address, &10);
+
+    // The operator's reserve is never touched again below.
+    s.client.deposit_token(&operator, &s.token.address, &400);
+
+    let idle_reserve =
+        storage::DataKey::TokenAccountBalance(s.token.address.clone(), operator.clone());
+    let max_key = storage::DataKey::TokenMaxLimit(s.token.address.clone());
+    let min_key = storage::DataKey::TokenMinDeposit(s.token.address.clone());
+    let full = drip_common::ttl::EXTEND_TTL_LEDGERS;
+
+    age_past_renewal_threshold(&s);
+    assert!(persistent_ttl(&s, &idle_reserve) < drip_common::ttl::MIN_TTL_LEDGERS);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    assert_eq!(persistent_ttl(&s, &idle_reserve), full);
+    assert_eq!(persistent_ttl(&s, &max_key), full);
+    assert_eq!(persistent_ttl(&s, &min_key), full);
+
+    age_past_renewal_threshold(&s);
+    assert!(persistent_ttl(&s, &idle_reserve) < drip_common::ttl::MIN_TTL_LEDGERS);
+    let recipient = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &recipient, &40);
+    assert_eq!(persistent_ttl(&s, &idle_reserve), full);
+    assert_eq!(persistent_ttl(&s, &max_key), full);
+    assert_eq!(persistent_ttl(&s, &min_key), full);
+}
+
+#[test]
+fn reserve_ttl_renewal_ignores_other_tokens() {
+    let s = Setup::new(1_000_000);
+    let admin = Address::generate(&s.env);
+    let other_token = s.env.register_stellar_asset_contract_v2(admin).address();
+    token::StellarAssetClient::new(&s.env, &other_token).mint(&s.owner, &1_000);
+    s.client.approve_token(&s.owner, &other_token, &true);
+    s.client.deposit_token(&s.owner, &other_token, &100);
+    let other_reserve = storage::DataKey::TokenAccountBalance(other_token.clone(), s.owner.clone());
+
+    age_past_renewal_threshold(&s);
+    let before = persistent_ttl(&s, &other_reserve);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    assert_eq!(persistent_ttl(&s, &other_reserve), before);
+}
+
+// ── Emergency sweep never touches tracked reserves ─────────────────────────
+
+fn sweep_setup() -> (Setup, Address, Address) {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    let admin = Address::generate(&s.env);
+    s.client.set_emergency_admin(&s.owner, &admin);
+    (s, operator, admin)
+}
+
+fn reserve_of(s: &Setup, account: &Address) -> i128 {
+    s.client
+        .get_token_account_balance(&s.token.address, account)
+}
+
+#[test]
+fn emergency_sweep_takes_only_stray_tokens_and_leaves_reserves_intact() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &700);
+    s.client.deposit_token(&operator, &s.token.address, &300);
+
+    // Tokens sent straight to the vault are not owed to anyone.
+    s.token.transfer(&s.user, &s.client.address, &250);
+
+    let recipient = Address::generate(&s.env);
+    let swept = s
+        .client
+        .emergency_sweep(&admin, &s.token.address, &recipient);
+    assert_eq!(swept, 250);
+    assert_eq!(s.token.balance(&recipient), 250);
+    assert_eq!(s.token.balance(&s.client.address), 1_000);
+    assert_eq!(reserve_of(&s, &s.owner), 700);
+    assert_eq!(reserve_of(&s, &operator), 300);
+
+    // Every reserved token can still be released in full afterwards.
+    let payee = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &payee, &300);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &payee, &700);
+    assert_eq!(s.token.balance(&payee), 1_000);
+    assert_eq!(s.token.balance(&s.client.address), 0);
+}
+
+#[test]
+fn emergency_sweep_of_a_single_stray_token_is_exact() {
+    let (s, _operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &500);
+    s.token.transfer(&s.user, &s.client.address, &1);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .emergency_sweep(&admin, &s.token.address, &recipient),
+        1
+    );
+    assert_eq!(s.token.balance(&s.client.address), 500);
+    assert_eq!(reserve_of(&s, &s.owner), 500);
+}
+
+#[test]
+fn emergency_sweep_refuses_when_balance_equals_reserves() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &600);
+    s.client.deposit_token(&operator, &s.token.address, &400);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+    assert_eq!(s.token.balance(&s.client.address), 1_000);
+    assert_eq!(s.token.balance(&recipient), 0);
+}
+
+#[test]
+fn repeated_emergency_sweep_cannot_drain_reserves() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &800);
+    s.client.deposit_token(&operator, &s.token.address, &200);
+    s.token.transfer(&s.user, &s.client.address, &90);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .emergency_sweep(&admin, &s.token.address, &recipient),
+        90
+    );
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+
+    // A partial release shrinks reserves and the balance together, so
+    // there is still nothing to sweep.
+    let payee = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &payee, &120);
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+    assert_eq!(s.token.balance(&s.client.address), 880);
+    assert_eq!(reserve_of(&s, &s.owner), 800);
+    assert_eq!(reserve_of(&s, &operator), 80);
+    assert_eq!(s.token.balance(&recipient), 90);
 }
 
 // ── Issue #759: Persistent storage TTL extension on balance updates ─────────
