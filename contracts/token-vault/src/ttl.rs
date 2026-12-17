@@ -35,4 +35,30 @@ pub fn extend_balance_ttl(
     if env.storage().persistent().has(&dep_key) {
         drip_common::ttl::bump_persistent(env, &dep_key);
     }
+
+    bump_token_reserve(env, token);
+}
+
+/// Renew every live reserve key for `token` on each balance mutation, so the
+/// reserves of long vesting streams that nobody touches for years stay live
+/// while the token is still in use.
+pub fn bump_token_reserve(env: &soroban_sdk::Env, token: &soroban_sdk::Address) {
+    use crate::storage::DataKey;
+
+    for key in crate::storage::tracked_vault_keys(env).iter() {
+        let for_token = match &key {
+            DataKey::TokenAccountBalance(key_token, _) | DataKey::TokenMaxLimit(key_token) => {
+                key_token == token
+            }
+            _ => false,
+        };
+        if for_token && env.storage().persistent().has(&key) {
+            drip_common::ttl::bump_persistent(env, &key);
+        }
+    }
+
+    let min_key = DataKey::TokenMinDeposit(token.clone());
+    if env.storage().persistent().has(&min_key) {
+        drip_common::ttl::bump_persistent(env, &min_key);
+    }
 }
