@@ -733,3 +733,58 @@ fn test_comprehensive_voting_power_snapshotting_across_ledger_boundaries() {
         Err(Ok(Error::InsufficientVotingWeight))
     );
 }
+
+#[test]
+fn unanimous_yes_below_quorum_cannot_execute() {
+    let (env, authority, fees, factory) = create_test_env();
+    let client = DripGovernorClient::new(&env, &env.register_contract(None, DripGovernor));
+    client.initialize(&authority, &fees, &factory);
+    configure_proposal_stake(&env, &client, &authority);
+    client.set_governance_supply(&authority, &100);
+    client.set_min_quorum_bps(&authority, &2000);
+    let id = client.propose(&authority, &3600);
+    client.cast_vote(&Address::generate(&env), &id, &true);
+    let proposal = client.get_proposal(&id);
+    assert_eq!((proposal.for_votes, proposal.against_votes), (1, 0));
+    env.ledger()
+        .set_timestamp(proposal.created_at + client.min_execution_delay());
+    assert_eq!(
+        client.try_execute_proposal(&authority, &id),
+        Err(Ok(Error::QuorumNotMet))
+    );
+    assert_eq!(client.proposal_state(&id), ProposalState::Defeated);
+    assert_eq!(client.get_proposal(&id).status, ProposalStatus::Active);
+}
+
+#[test]
+fn proposal_state_tracks_quorum_timelock_and_terminal_states() {
+    let (env, authority, fees, factory) = create_test_env();
+    let client = DripGovernorClient::new(&env, &env.register_contract(None, DripGovernor));
+    client.initialize(&authority, &fees, &factory);
+    configure_proposal_stake(&env, &client, &authority);
+    client.set_governance_supply(&authority, &10);
+    client.set_min_quorum_bps(&authority, &2000);
+    assert_eq!(
+        client.try_proposal_state(&1),
+        Err(Ok(Error::ProposalNotFound))
+    );
+    let id = client.propose(&authority, &3600);
+    let canceled = client.propose(&authority, &3600);
+    let expired = client.propose(&authority, &3600);
+    client.cancel_proposal(&authority, &canceled);
+    assert_eq!(client.proposal_state(&id), ProposalState::Pending);
+    client.cast_vote(&Address::generate(&env), &id, &true);
+    assert_eq!(client.proposal_state(&id), ProposalState::Active);
+    client.cast_abstain_vote(&Address::generate(&env), &id);
+    assert_eq!(client.proposal_state(&id), ProposalState::Queued);
+    let opens = env.ledger().timestamp() + client.min_execution_delay();
+    env.ledger().set_timestamp(opens);
+    assert_eq!(client.proposal_state(&id), ProposalState::Succeeded);
+    env.ledger().set_timestamp(opens + 3600);
+    assert_eq!(client.proposal_state(&id), ProposalState::Succeeded);
+    client.execute_proposal(&authority, &id);
+    env.ledger().set_timestamp(opens + 3601);
+    assert_eq!(client.proposal_state(&id), ProposalState::Executed);
+    assert_eq!(client.proposal_state(&canceled), ProposalState::Canceled);
+    assert_eq!(client.proposal_state(&expired), ProposalState::Expired);
+}

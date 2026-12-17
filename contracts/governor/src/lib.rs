@@ -174,6 +174,20 @@ fn cast_ballot(
     Ok(())
 }
 
+/// Derived execution state. Stored proposal statuses and their indexes are unchanged.
+#[soroban_sdk::contracttype]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProposalState {
+    Pending,
+    Active,
+    Defeated,
+    Succeeded,
+    Queued,
+    Expired,
+    Canceled,
+    Executed,
+}
+
 #[contract]
 pub struct DripGovernor;
 
@@ -1025,10 +1039,6 @@ impl DripGovernor {
         storage::proposals_by_status(&env, status)
     }
 
-    /// Execute a proposal that has passed voting.
-    ///
-    /// Fails with `ProposalExpired` if the execution window has elapsed.
-    /// Fails with `ProposalNotPending` if the proposal has been executed or cancelled.
     /// Minimum delay (7 days) required between proposal creation and execution (Issue #688).
     pub const MIN_EXECUTION_DELAY: u64 = 604_800;
 
@@ -1045,6 +1055,53 @@ impl DripGovernor {
             .ok_or(Error::ProposalNotFound)
     }
 
+    /// Current state without mutating the stored status or its index.
+    /// Quorum queues a voted proposal until the timelock opens. Execution
+    /// requires turnout, not a yes majority. Late votes can still restore quorum.
+    pub fn proposal_state(env: Env, proposal_id: u64) -> Result<ProposalState, Error> {
+        let proposal = Self::get_proposal(env.clone(), proposal_id)?;
+        Self::derive_state(&env, proposal_id, &proposal)
+    }
+
+    fn derive_state(env: &Env, id: u64, proposal: &Proposal) -> Result<ProposalState, Error> {
+        match proposal.status {
+            ProposalStatus::Executed => return Ok(ProposalState::Executed),
+            ProposalStatus::Cancelled | ProposalStatus::Vetoed => {
+                return Ok(ProposalState::Canceled)
+            }
+            ProposalStatus::Defeated => return Ok(ProposalState::Defeated),
+            ProposalStatus::Pending | ProposalStatus::Active => {}
+        }
+        let config = config::load(env)?;
+        let delay = config.timelock_delay_secs.max(Self::MIN_EXECUTION_DELAY);
+        let elapsed = env.ledger().timestamp().saturating_sub(proposal.created_at);
+        if elapsed > delay.saturating_add(proposal.execution_window_secs) {
+            return Ok(ProposalState::Expired);
+        }
+        if elapsed < delay && proposal.status == ProposalStatus::Pending {
+            return Ok(ProposalState::Pending);
+        }
+        let quorum_met = if config.min_quorum_bps == 0 {
+            true
+        } else {
+            let supply = Self::governance_supply(env.clone());
+            let snapshot = storage::get_token_supply_snapshot(env, id).unwrap_or(supply);
+            let threshold =
+                (supply.min(snapshot) as u128 * config.min_quorum_bps as u128 / 10_000) as u64;
+            let votes = proposal
+                .for_votes
+                .saturating_add(proposal.against_votes)
+                .saturating_add(storage::get_abstain_votes(env, id));
+            votes >= threshold
+        };
+        Ok(match (elapsed < delay, quorum_met) {
+            (true, false) => ProposalState::Active,
+            (true, true) => ProposalState::Queued,
+            (false, false) => ProposalState::Defeated,
+            (false, true) => ProposalState::Succeeded,
+        })
+    }
+
     /// Execute a proposal that has passed voting.
     ///
     /// Fails with `TimelockNotMet` if the proposal has not elapsed MIN_EXECUTION_DELAY.
@@ -1056,47 +1113,17 @@ impl DripGovernor {
         role::require_executor(&env, &executor)?;
         ttl::bump(&env);
 
-        let proposal: storage::Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)?;
-
-        if proposal.status != storage::ProposalStatus::Pending
-            && proposal.status != storage::ProposalStatus::Active
-        {
-            return Err(Error::ProposalNotPending);
-        }
-
-        let timelock_secs = config::load(&env)?
-            .timelock_delay_secs
-            .max(Self::MIN_EXECUTION_DELAY);
-        let elapsed = env.ledger().timestamp().saturating_sub(proposal.created_at);
-        if elapsed < timelock_secs {
-            return Err(Error::TimelockNotMet);
-        }
-        if elapsed > proposal.execution_window_secs.saturating_add(timelock_secs) {
-            return Err(Error::ProposalExpired);
-        }
-
-        let min_quorum_bps = config::load(&env)?.min_quorum_bps;
-        if min_quorum_bps > 0 {
-            let snapshot_supply = storage::get_token_supply_snapshot(&env, proposal_id)
-                .unwrap_or_else(|| Self::governance_supply(env.clone()));
-            let current_supply = Self::governance_supply(env.clone());
-            let active_supply = if current_supply < snapshot_supply {
-                current_supply
-            } else {
-                snapshot_supply
-            };
-            let quorum_threshold = (active_supply as u128 * min_quorum_bps as u128 / 10_000) as u64;
-            let total_votes = proposal
-                .for_votes
-                .saturating_add(proposal.against_votes)
-                .saturating_add(storage::get_abstain_votes(&env, proposal_id));
-            if total_votes < quorum_threshold {
-                return Err(Error::QuorumNotMet);
+        let proposal = Self::get_proposal(env.clone(), proposal_id)?;
+        match Self::derive_state(&env, proposal_id, &proposal)? {
+            ProposalState::Succeeded => {}
+            ProposalState::Expired => return Err(Error::ProposalExpired),
+            ProposalState::Defeated if proposal.status != ProposalStatus::Defeated => {
+                return Err(Error::QuorumNotMet)
             }
+            ProposalState::Pending | ProposalState::Active | ProposalState::Queued => {
+                return Err(Error::TimelockNotMet)
+            }
+            _ => return Err(Error::ProposalNotPending),
         }
 
         refund_proposal_stake(&env, proposal_id, &proposal.author)?;
