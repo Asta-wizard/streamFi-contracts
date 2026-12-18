@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { gql } from '@apollo/client';
 import { useQuery, useMutation } from '@apollo/client/react';
+import { transactionExplorerUrl } from '../lib/explorer';
+import type { Network } from '../lib/types';
 
 const MUTATION_TIMEOUT_MS = 10_000;
 const TRANSACTION_TIMEOUT_MS = 10_000;
@@ -12,6 +14,7 @@ export const GET_TRANSACTIONS = gql`
       amount
       date
       status
+      hash
     }
   }
 `;
@@ -23,12 +26,15 @@ const TRIGGER_ACTION = gql`
       amount
       date
       status
+      hash
     }
   }
 `;
 
 interface TransactionHistoryProps {
   onRefreshNeeded?: () => void;
+  /** Network the transactions were submitted on; selects the explorer. */
+  networkId?: Network['id'];
 }
 
 interface Transaction {
@@ -36,13 +42,18 @@ interface Transaction {
   amount: number;
   date: string;
   status: string;
+  /** On-chain transaction hash; absent until the transaction is submitted. */
+  hash?: string | null;
 }
 
 interface TransactionsData {
   transactions: Transaction[];
 }
 
-export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ onRefreshNeeded }) => {
+export const TransactionHistory: React.FC<TransactionHistoryProps> = ({
+  onRefreshNeeded,
+  networkId = 'testnet',
+}) => {
   const { data, loading, error } = useQuery<TransactionsData>(GET_TRANSACTIONS);
   const [timedOut, setTimedOut] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -92,13 +103,21 @@ export const TransactionHistory: React.FC<TransactionHistoryProps> = ({ onRefres
       {actionError && <p className="action-error">{actionError}</p>}
 
       <ul className="transaction-list">
-        {data?.transactions?.map((tx: Transaction) => (
-          <li key={tx.id} className="transaction-item">
-            <span>{tx.date}</span>
-            <span>${tx.amount}</span>
-            <span>Status: {tx.status}</span>
-          </li>
-        ))}
+        {data?.transactions?.map((tx: Transaction) => {
+          const explorerUrl = tx.hash ? transactionExplorerUrl(networkId, tx.hash) : null;
+          return (
+            <li key={tx.id} className="transaction-item">
+              <span>{tx.date}</span>
+              <span>${tx.amount}</span>
+              <span>Status: {tx.status}</span>
+              {explorerUrl && (
+                <a href={explorerUrl} target="_blank" rel="noopener noreferrer">
+                  View on Stellar Expert
+                </a>
+              )}
+            </li>
+          );
+        })}
         {(!data?.transactions || data.transactions.length === 0) && (
           <p>No transactions found.</p>
         )}

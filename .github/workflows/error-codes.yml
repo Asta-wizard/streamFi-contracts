@@ -4,12 +4,14 @@ on:
   push:
     branches: [main]
     paths:
-      - 'contracts/*/src/errors.rs'
+      - 'contracts/*/src/**/*.rs'
+      - 'src/**/*.rs'
       - 'scripts/validate-error-codes.py'
   pull_request:
     branches: [main]
     paths:
-      - 'contracts/*/src/errors.rs'
+      - 'contracts/*/src/**/*.rs'
+      - 'src/**/*.rs'
       - 'scripts/validate-error-codes.py'
 
 jobs:

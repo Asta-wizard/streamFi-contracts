@@ -19,6 +19,7 @@
     "@apollo/client": "^4.2.8",
     "@stellar/freighter-api": "^6.0.1",
     "@stellar/stellar-sdk": "^17.0.1",
+    "@stellar/varial-sdk": "^7.0.0",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "graphql": "^16.14.2",

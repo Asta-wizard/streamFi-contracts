@@ -1,74 +1,74 @@
 #!/usr/bin/env python3
 """
-Validate that on-chain Error enum variants have consistent error codes across contracts.
-Extracts error codes from all contract error.rs files and verifies no conflicts exist.
+Detect duplicate numeric discriminants in every `#[contracterror]` enum.
+
+A contract error is decoded from (contract, code), so a code repeated inside
+one enum is ambiguous and fails the check. Different enums number their
+variants independently (see docs/contract-errors.md), so codes they share are
+reported for information only.
+
+Runs in O(n) time and O(v) space: n = bytes of Rust source, v = variants.
 """
 
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Iterator, List, Tuple
 
-def extract_error_codes(file_path: str) -> Dict[str, int]:
-    """Extract error variant names and codes from a Rust error.rs file."""
-    errors = {}
-    with open(file_path, 'r') as f:
-        content = f.read()
+ROOT = Path(__file__).resolve().parent.parent
+SOURCE_GLOBS = ('contracts/*/src/**/*.rs', 'src/**/*.rs')
 
-    # Find error enum and extract variants
-    # Pattern: `VariantName = code,` or `VariantName = code,` with optional comments
-    pattern = r'(\w+)\s*=\s*(\d+)'
-    matches = re.findall(pattern, content)
+LINE_COMMENT = re.compile(r'//[^\n]*')
+# The attribute, any further attributes, then the enum. Contract error enums
+# are fieldless, so the body ends at the first closing brace.
+ERROR_ENUM = re.compile(
+    r'#\[(?:soroban_sdk::)?contracterror[^\]]*\]\s*'
+    r'(?:#\[[^\]]*\]\s*)*'
+    r'(?:pub(?:\([^)]*\))?\s+)?enum\s+(\w+)\s*\{([^}]*)\}'
+)
+VARIANT = re.compile(r'(\w+)\s*=\s*(\d[\d_]*)')
 
-    for variant, code in matches:
-        code_int = int(code)
-        errors[variant] = code_int
 
-    return errors
+def error_enums() -> Iterator[Tuple[str, List[Tuple[str, int]]]]:
+    """Yield (`path::Enum`, [(variant, code), ...]) for each error enum."""
+    for pattern in SOURCE_GLOBS:
+        for path in sorted(ROOT.glob(pattern)):
+            source = LINE_COMMENT.sub('', path.read_text(encoding='utf-8'))
+            for name, body in ERROR_ENUM.findall(source):
+                label = f'{path.relative_to(ROOT).as_posix()}::{name}'
+                yield label, [(v, int(code)) for v, code in VARIANT.findall(body)]
 
-def main():
-    contract_dirs = [
-        'contracts/factory/src/errors.rs',
-        'contracts/governor/src/errors.rs',
-        'contracts/stream/src/errors.rs',
-        'contracts/oracle/src/errors.rs',
-        'contracts/token-vault/src/errors.rs',
-        'contracts/batch-processor/src/errors.rs',
-    ]
 
+def main() -> int:
     conflicts = []
-    all_codes = {}  # Track all error codes across contracts
+    enums_by_code = {}
+    enum_count = 0
 
-    # Validate each contract has no duplicate error codes
-    for contract_file in contract_dirs:
-        if not Path(contract_file).exists():
-            continue
-
-        contract_name = contract_file.split('/')[1]
-        errors = extract_error_codes(contract_file)
-
-        # Check for duplicate codes within the same contract
-        code_to_variant = {}
-        for variant, code in errors.items():
-            if code in code_to_variant:
+    for label, variants in error_enums():
+        enum_count += 1
+        variant_by_code = {}
+        for variant, code in variants:
+            if code in variant_by_code:
                 conflicts.append(
-                    f"ERROR: {contract_name}: error code {code} defined for both "
-                    f"'{code_to_variant[code]}' and '{variant}'"
+                    f"ERROR: {label}: error code {code} defined for both "
+                    f"'{variant_by_code[code]}' and '{variant}'"
                 )
-            code_to_variant[code] = variant
+                continue
+            variant_by_code[code] = variant
+            enums_by_code[code] = enums_by_code.get(code, 0) + 1
 
-            # Track code across contracts
-            if code not in all_codes:
-                all_codes[code] = []
-            all_codes[code].append((contract_name, variant))
-
+    if not enum_count:
+        print('ERROR: no #[contracterror] enums found')
+        return 1
     if conflicts:
-        for conflict in conflicts:
-            print(conflict)
-        sys.exit(1)
-    else:
-        print("[OK] All error codes are valid (no duplicates within contracts)")
-        sys.exit(0)
+        print('\n'.join(conflicts))
+        return 1
+
+    shared = sum(1 for count in enums_by_code.values() if count > 1)
+    print(f'[OK] {enum_count} error enums checked, no duplicate codes within any enum')
+    print(f'[INFO] {shared} codes are reused across enums; decode errors per contract')
+    return 0
+
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
