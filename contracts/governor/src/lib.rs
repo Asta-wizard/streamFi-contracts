@@ -38,6 +38,24 @@ pub use storage::{
     VoteTallySnapshot,
 };
 
+fn execute_action(env: &Env, action: &Action) -> Result<(), Error> {
+    use soroban_sdk::{xdr::FromXdr, TryFromVal, Val};
+    let mut name = [0u8; 32];
+    let bytes = name
+        .get_mut(..action.function.len() as usize)
+        .ok_or(Error::InvalidParam)?;
+    action.function.copy_into_slice(bytes);
+    let name = core::str::from_utf8(bytes).map_err(|_| Error::InvalidParam)?;
+    let function = Symbol::try_from_val(env, &name).map_err(|_| Error::InvalidParam)?;
+    let args = if action.params.is_empty() {
+        Vec::new(env)
+    } else {
+        Vec::<Val>::from_xdr(env, &action.params).map_err(|_| Error::InvalidParam)?
+    };
+    env.invoke_contract::<Val>(&action.target, &function, args);
+    Ok(())
+}
+
 /// Returns `true` when the governor is under an emergency pause.
 ///
 /// Defaults to `false` when the key has never been set — e.g. a governor
@@ -83,6 +101,15 @@ fn refund_proposal_stake(env: &Env, proposal_id: u64, author: &Address) -> Resul
     Ok(())
 }
 
+/// Earliest timestamp at which `proposal` may execute: creation time plus the
+/// timelock delay fixed when it was proposed. Later `set_timelock_delay` calls
+/// never move it, because `expires_at` is stored at creation.
+fn proposal_eta(proposal: &storage::Proposal) -> u64 {
+    proposal
+        .expires_at
+        .saturating_sub(proposal.execution_window_secs)
+}
+
 fn cast_ballot(
     env: Env,
     voter: Address,
@@ -97,23 +124,15 @@ fn cast_ballot(
         return Err(Error::AlreadyVoted);
     }
 
-    let mut proposal: storage::Proposal = env
-        .storage()
-        .instance()
-        .get(&DataKey::Proposal(proposal_id))
-        .ok_or(Error::ProposalNotFound)?;
+    let mut proposal: storage::Proposal =
+        storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
     if proposal.status != storage::ProposalStatus::Pending
         && proposal.status != storage::ProposalStatus::Active
     {
         return Err(Error::ProposalNotPending);
     }
 
-    let elapsed = env.ledger().timestamp().saturating_sub(proposal.created_at);
-    if elapsed
-        > proposal
-            .execution_window_secs
-            .saturating_add(DripGovernor::MIN_EXECUTION_DELAY)
-    {
+    if env.ledger().timestamp() > proposal.expires_at {
         return Err(Error::ProposalExpired);
     }
 
@@ -167,7 +186,18 @@ fn cast_ballot(
     }
 
     if let Some(support) = support {
-        events::vote_cast(&env, &voter, proposal_id, support, rationale);
+        let abstain_votes = storage::get_abstain_votes(&env, proposal_id);
+        events::vote_cast(
+            &env,
+            &voter,
+            proposal_id,
+            support,
+            weight,
+            proposal.for_votes,
+            proposal.against_votes,
+            abstain_votes,
+            rationale,
+        );
     } else {
         events::vote_abstain_cast(&env, &voter, proposal_id);
     }
@@ -844,7 +874,7 @@ impl DripGovernor {
         assert_not_paused(&env)?;
         role::require_role_or_admin(&env, &caller, Role::Admin)?;
         let old_seconds = config::load(&env)?.timelock_delay_secs;
-        config::set_timelock_delay(&env, seconds);
+        config::set_timelock_delay(&env, seconds)?;
         events::set_timelock_delay(&env, &caller, old_seconds, seconds);
         Ok(())
     }
@@ -966,6 +996,17 @@ impl DripGovernor {
             return Err(Error::InvalidParam);
         }
         let stake_config = config::load(&env)?;
+        let delay = stake_config
+            .timelock_delay_secs
+            .max(Self::MIN_EXECUTION_DELAY);
+        let lifetime = delay
+            .checked_add(execution_window_secs)
+            .ok_or(Error::InvalidParam)?;
+        let created_at = env.ledger().timestamp();
+        let expires_at = created_at
+            .checked_add(lifetime)
+            .ok_or(Error::InvalidParam)?;
+        ttl::extend_for_proposal(&env, stake_config.voting_period_ledgers, lifetime)?;
         let token = stake_config
             .proposal_stake_token
             .as_ref()
@@ -976,7 +1017,6 @@ impl DripGovernor {
             &env.current_contract_address(),
             &stake_config.min_proposal_stake,
         );
-        ttl::extend_for_proposal(&env, Self::MIN_EXECUTION_DELAY, execution_window_secs);
 
         let counter: u64 = env
             .storage()
@@ -989,7 +1029,8 @@ impl DripGovernor {
 
         let proposal = storage::Proposal {
             author: caller.clone(),
-            created_at: env.ledger().timestamp(),
+            created_at,
+            expires_at,
             snapshot_ledger,
             execution_window_secs,
             status: storage::ProposalStatus::Pending,
@@ -1049,10 +1090,23 @@ impl DripGovernor {
 
     /// Read-only: get a proposal by ID.
     pub fn get_proposal(env: Env, proposal_id: u64) -> Result<Proposal, Error> {
-        env.storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)
+        storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)
+    }
+
+    /// Read-only: earliest ledger timestamp at which `proposal_id` may execute.
+    ///
+    /// `execute_proposal` requires `env.ledger().timestamp() >= proposal_eta`.
+    pub fn proposal_eta(env: Env, proposal_id: u64) -> Result<u64, Error> {
+        let proposal = storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
+        Ok(proposal_eta(&proposal))
+    }
+
+    /// Read-only: whether `voter` already holds a vote receipt for `proposal_id`.
+    ///
+    /// Every ballot type (for, against, abstain) writes the same receipt, so a
+    /// `true` here means any further `cast_vote*` call fails with `AlreadyVoted`.
+    pub fn has_voted(env: Env, proposal_id: u64, voter: Address) -> bool {
+        storage::has_voted(&env, proposal_id, &voter)
     }
 
     /// Current state without mutating the stored status or its index.
@@ -1113,40 +1167,75 @@ impl DripGovernor {
         role::require_executor(&env, &executor)?;
         ttl::bump(&env);
 
-        let proposal = Self::get_proposal(env.clone(), proposal_id)?;
-        match Self::derive_state(&env, proposal_id, &proposal)? {
-            ProposalState::Succeeded => {}
-            ProposalState::Expired => return Err(Error::ProposalExpired),
-            ProposalState::Defeated if proposal.status != ProposalStatus::Defeated => {
-                return Err(Error::QuorumNotMet)
-            }
-            ProposalState::Pending | ProposalState::Active | ProposalState::Queued => {
-                return Err(Error::TimelockNotMet)
+        let proposal: storage::Proposal =
+            storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
+
+        if proposal.status != storage::ProposalStatus::Pending
+            && proposal.status != storage::ProposalStatus::Active
+        {
+            return Err(Error::ProposalNotPending);
+        }
+
+        let now = env.ledger().timestamp();
+        if now > proposal.expires_at {
+            return Err(Error::ProposalExpired);
+        }
+        if now < proposal_eta(&proposal) {
+            return Err(Error::TimelockNotMet);
+        }
+
+        let min_quorum_bps = config::load(&env)?.min_quorum_bps;
+        if min_quorum_bps > 0 {
+            let snapshot_supply = storage::get_token_supply_snapshot(&env, proposal_id)
+                .unwrap_or_else(|| Self::governance_supply(env.clone()));
+            let current_supply = Self::governance_supply(env.clone());
+            let active_supply = if current_supply < snapshot_supply {
+                current_supply
+            } else {
+                snapshot_supply
+            };
+            let quorum_threshold = (active_supply as u128 * min_quorum_bps as u128 / 10_000) as u64;
+            let total_votes = proposal
+                .for_votes
+                .saturating_add(proposal.against_votes)
+                .saturating_add(storage::get_abstain_votes(&env, proposal_id));
+            if total_votes < quorum_threshold {
+                return Err(Error::QuorumNotMet);
             }
             _ => return Err(Error::ProposalNotPending),
         }
 
-        refund_proposal_stake(&env, proposal_id, &proposal.author)?;
         storage::set_proposal_status(&env, proposal_id, storage::ProposalStatus::Executed);
+        for action in proposal.actions.iter() {
+            execute_action(&env, &action)?;
+        }
+        refund_proposal_stake(&env, proposal_id, &proposal.author)?;
+        let abstain_votes = storage::get_abstain_votes(&env, proposal_id);
+        events::proposal_executed(
+            &env,
+            &executor,
+            proposal_id,
+            proposal.for_votes,
+            proposal.against_votes,
+            abstain_votes,
+        );
 
         Ok(())
     }
 
     /// Cancel a proposal before it is executed.
     ///
-    /// Only the proposal author may cancel, whether the proposal is still
-    /// pending or already active. Fails with `ProposalNotPending` if it has
-    /// already been executed or cancelled.
+    /// Either the original proposal author or a `SecurityGuardian` may cancel,
+    /// whether the proposal is still pending or already active. Fails with
+    /// `ProposalNotPending` if it has already been executed or cancelled.
     pub fn cancel_proposal(env: Env, caller: Address, proposal_id: u64) -> Result<(), Error> {
+        caller.require_auth();
         ttl::bump(&env);
 
-        let proposal: storage::Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)?;
+        let proposal: storage::Proposal =
+            storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
 
-        if caller != proposal.author {
+        if caller != proposal.author && !role::has_role(&env, Role::SecurityGuardian, &caller) {
             return Err(Error::NotAuthorized);
         }
 
@@ -1172,11 +1261,8 @@ impl DripGovernor {
         role::require_role(&env, &caller, Role::Admin)?;
         ttl::bump(&env);
 
-        let proposal: storage::Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)?;
+        let proposal: storage::Proposal =
+            storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
         if proposal.status != storage::ProposalStatus::Pending
             && proposal.status != storage::ProposalStatus::Active
         {
@@ -1202,11 +1288,8 @@ impl DripGovernor {
         role::require_role(&env, &caller, Role::SecurityGuardian)?;
         ttl::bump(&env);
 
-        let proposal: storage::Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)?;
+        let proposal: storage::Proposal =
+            storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
         if proposal.status != storage::ProposalStatus::Pending
             && proposal.status != storage::ProposalStatus::Active
         {
@@ -1258,11 +1341,8 @@ impl DripGovernor {
         role::require_role(&env, &caller, Role::Admin)?;
         ttl::bump(&env);
 
-        let proposal: storage::Proposal = env
-            .storage()
-            .instance()
-            .get(&DataKey::Proposal(proposal_id))
-            .ok_or(Error::ProposalNotFound)?;
+        let proposal: storage::Proposal =
+            storage::load_proposal(&env, proposal_id).ok_or(Error::ProposalNotFound)?;
 
         if proposal.status != storage::ProposalStatus::Pending
             && proposal.status != storage::ProposalStatus::Active

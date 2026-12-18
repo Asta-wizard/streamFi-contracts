@@ -4,6 +4,7 @@ import { useMutation, useApolloClient } from '@apollo/client/react';
 import { validateStreamPayload } from '../lib/validateStreamPayload';
 import { useFeeEstimate } from '../lib/useFeeEstimate';
 import { useWalletSession } from '../lib/useWalletSession';
+import { requestWalletAddress, WALLET_INSTALL_URL } from '../lib/wallet';
 
 const FACTORY_ADDRESS = process.env.REACT_APP_FACTORY_ADDRESS ?? '';
 
@@ -33,6 +34,8 @@ export const WalletConnection: React.FC = () => {
   const [amount, setAmount] = useState('');
   const [ratePerSecond, setRatePerSecond] = useState('');
   const [validationErrors, setValidationErrors] = useState<string[]>([]);
+  const [walletMissing, setWalletMissing] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const client = useApolloClient();
 
   const hasValidInputs = validateStreamPayload({
@@ -114,17 +117,17 @@ export const WalletConnection: React.FC = () => {
   };
 
   const handleConnect = async () => {
-    // Delegates to an injected wallet extension (e.g. Freighter) when
-    // present; falls back to a manual address prompt otherwise so the
-    // session lifecycle below can still be exercised without one installed.
-    const injected = (window as unknown as { freighter?: { getPublicKey?: () => Promise<string> } }).freighter;
+    setConnecting(true);
+    setValidationErrors([]);
     try {
-      const address = injected?.getPublicKey
-        ? await injected.getPublicKey()
-        : window.prompt('Enter a Stellar address to simulate a wallet connection:');
-      if (address) connect(address);
+      const result = await requestWalletAddress();
+      setWalletMissing(result.status === 'not-installed');
+      if (result.status === 'connected') connect(result.address);
+      if (result.status === 'failed') setValidationErrors([result.message]);
     } catch (e) {
       setValidationErrors([e instanceof Error ? e.message : 'Failed to connect wallet.']);
+    } finally {
+      setConnecting(false);
     }
   };
 
@@ -141,9 +144,18 @@ export const WalletConnection: React.FC = () => {
             </button>
           </>
         ) : (
-          <button type="button" onClick={handleConnect}>
-            Connect Wallet
+          <button type="button" onClick={handleConnect} disabled={connecting}>
+            {connecting ? 'Connecting...' : walletMissing ? 'Retry' : 'Connect Wallet'}
           </button>
+        )}
+        {walletMissing && !isConnected && (
+          <p className="wallet-missing" role="alert">
+            Freighter (now Varial) was not detected.{' '}
+            <a href={WALLET_INSTALL_URL} target="_blank" rel="noopener noreferrer">
+              Install the extension
+            </a>
+            , reload this page, then connect again.
+          </p>
         )}
         {didExpire && !isConnected && (
           <p className="wallet-session-expired" role="alert">

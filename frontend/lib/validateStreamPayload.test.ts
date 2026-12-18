@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
+import { StrKey } from '@stellar/stellar-sdk/base';
 import { validateStreamPayload } from './validateStreamPayload';
 
-const VALID_RECIPIENT = 'G'.padEnd(56, 'A');
-const VALID_CONTRACT_RECIPIENT = 'C'.padEnd(56, 'A');
+const VALID_RECIPIENT = StrKey.encodeEd25519PublicKey(Buffer.alloc(32));
+const VALID_CONTRACT_RECIPIENT = StrKey.encodeContract(Buffer.alloc(32));
 
 function payload(overrides: Partial<{ recipient: string; amount: string; ratePerSecond: string }> = {}) {
   return {

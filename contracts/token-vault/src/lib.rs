@@ -12,19 +12,21 @@ use drip_stream::DripStreamClient;
 use errors::Error;
 use soroban_sdk::{contract, contractimpl, contracttype, token, Address, BytesN, Env, Map, Vec};
 use storage::{
-    check_vault_balance, get_depositor_token_balance, get_emergency_admin, get_emergency_migration,
-    get_max_limit, get_operator, get_operator_withdraw_limit, get_owner, get_owner_proposal_ttl,
-    get_pending_owner, get_pending_owner_proposed_at, get_pending_owner_proposer,
-    get_strategy_swept, get_token, get_token_account_balance, get_token_max_limit,
-    get_token_min_deposit, is_paused, is_strategy_approved, is_token_approved,
+    check_vault_balance, claim_fee_balance, decrement_stream_reserve, get_depositor_token_balance,
+    get_emergency_admin, get_emergency_migration, get_fee_balance, get_max_limit, get_operator,
+    get_operator_withdraw_limit, get_owner, get_owner_proposal_ttl, get_pending_owner,
+    get_pending_owner_proposed_at, get_pending_owner_proposer, get_strategy_swept,
+    get_stream_reserve, get_token, get_token_account_balance, get_token_max_limit,
+    get_token_min_deposit, increment_fee_balance, increment_stream_reserve, is_paused,
+    is_strategy_approved, is_stream_authorized as store_is_stream_authorized, is_token_approved,
     record_vault_balance, remove_emergency_migration, remove_operator, remove_pending_owner,
     remove_pending_owner_proposed_at, remove_pending_owner_proposer, set_depositor_token_balance,
     set_emergency_admin, set_emergency_migration, set_max_limit, set_operator,
     set_operator_withdraw_limit, set_owner, set_owner_proposal_ttl as store_owner_proposal_ttl,
     set_paused, set_pending_owner, set_pending_owner_proposed_at, set_pending_owner_proposer,
-    set_strategy_approved, set_strategy_swept, set_token, set_token_account_balance,
-    set_token_approved, set_token_max_limit, set_token_min_deposit, tracked_liability_for_token,
-    DataKey, EmergencyMigration,
+    set_strategy_approved, set_strategy_swept, set_stream_authorized, set_token,
+    set_token_account_balance, set_token_approved, set_token_max_limit, set_token_min_deposit,
+    tracked_liability_for_token, DataKey, EmergencyMigration,
 };
 use ttl::bump_instance;
 
@@ -1153,6 +1155,20 @@ impl TokenVault {
         token::Client::new(&env, &token).balance(&env.current_contract_address())
     }
 
+    /// Read-only solvency check for one token.
+    ///
+    /// Returns `(actual_balance, required_balance)`: what the vault holds of
+    /// `token` right now, and the sum of every tracked account balance it
+    /// owes for that token (the same liability `emergency_sweep` protects).
+    /// The vault is solvent for `token` when `actual_balance >= required_balance`.
+    /// Fees taken by `deposit_with_fee` never enter the vault, so they add
+    /// nothing to the requirement. Tokens moved out by `sweep_to_strategy`
+    /// are not counted in `actual_balance`; see `strategy_swept`.
+    pub fn check_solvency(env: Env, token: Address) -> (i128, i128) {
+        let actual = token::Client::new(&env, &token).balance(&env.current_contract_address());
+        (actual, tracked_liability_for_token(&env, &token))
+    }
+
     /// Sets the maximum deposit limit for a specific token (Issue #724).
     pub fn set_token_max_limit(
         env: Env,
@@ -1577,5 +1593,158 @@ impl TokenVault {
     /// Read-only: the emergency migration timelock duration in seconds (Issue #679).
     pub fn emergency_timelock_seconds(_env: Env) -> u64 {
         EMERGENCY_MIGRATION_TIMELOCK_SECONDS
+    }
+
+    /// Registers a verified stream contract in the vault withdrawal allowlist (#1072).
+    pub fn authorize_stream(env: Env, caller: Address, stream: Address) -> Result<(), Error> {
+        caller.require_auth();
+        let owner = get_owner(&env).ok_or(Error::NotInitialized)?;
+        if caller != owner {
+            return Err(Error::NotAuthorized);
+        }
+        if is_zero_address(&env, &stream) {
+            return Err(Error::InvalidParam);
+        }
+        set_stream_authorized(&env, &stream, true);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// Removes a stream contract from the vault withdrawal allowlist (#1072).
+    pub fn revoke_stream(env: Env, caller: Address, stream: Address) -> Result<(), Error> {
+        caller.require_auth();
+        let owner = get_owner(&env).ok_or(Error::NotInitialized)?;
+        if caller != owner {
+            return Err(Error::NotAuthorized);
+        }
+        set_stream_authorized(&env, &stream, false);
+        bump_instance(&env);
+        Ok(())
+    }
+
+    /// Returns whether `stream` is authorized to instruct vault withdrawals (#1072).
+    pub fn is_stream_authorized(env: Env, stream: Address) -> bool {
+        store_is_stream_authorized(&env, &stream)
+    }
+
+    /// Funds and records a per-stream reserved balance using compact `VaultKey::StreamReserve` (#1074).
+    pub fn reserve_for_stream(
+        env: Env,
+        stream: Address,
+        token: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        assert_not_paused(&env)?;
+        if !store_is_stream_authorized(&env, &stream) {
+            return Err(Error::NotAuthorized);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        if amount > MAX_VAULT_DEPOSIT {
+            return Err(Error::DepositExceedsMax);
+        }
+        from.require_auth();
+        non_reentrant!(&env, {
+            let client = token::Client::new(&env, &token);
+            client.transfer(&from, &env.current_contract_address(), &amount);
+            let next = increment_stream_reserve(&env, &stream, &token, amount)?;
+            bump_instance(&env);
+            Ok(next)
+        })
+    }
+
+    /// Returns the reserved balance for `(stream, token)` (#1074).
+    pub fn stream_reserve(env: Env, stream: Address, token: Address) -> i128 {
+        get_stream_reserve(&env, &stream, &token)
+    }
+
+    /// Releases reserved funds for an authorized stream contract (#1072, #1073, #1074).
+    pub fn stream_withdraw(
+        env: Env,
+        stream: Address,
+        token: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        assert_not_paused(&env)?;
+        stream.require_auth();
+        if !store_is_stream_authorized(&env, &stream) {
+            return Err(Error::NotAuthorized);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        non_reentrant!(&env, {
+            let remaining = decrement_stream_reserve(&env, &stream, &token, amount)?;
+            let client = token::Client::new(&env, &token);
+            let vault_addr = env.current_contract_address();
+            if client.balance(&vault_addr) < amount {
+                return Err(Error::InsufficientVaultLiquidity);
+            }
+            client.transfer(&vault_addr, &to, &amount);
+            bump_instance(&env);
+            Ok(remaining)
+        })
+    }
+
+    /// Collects and accounts protocol fees separately from user stream reserves (#1075).
+    pub fn accrue_protocol_fee(
+        env: Env,
+        caller: Address,
+        token: Address,
+        from: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        assert_not_paused(&env)?;
+        caller.require_auth();
+        let owner = get_owner(&env).ok_or(Error::NotInitialized)?;
+        if caller != owner && !store_is_stream_authorized(&env, &caller) {
+            return Err(Error::NotAuthorized);
+        }
+        if amount <= 0 {
+            return Err(Error::InvalidAmount);
+        }
+        from.require_auth();
+        non_reentrant!(&env, {
+            let client = token::Client::new(&env, &token);
+            client.transfer(&from, &env.current_contract_address(), &amount);
+            let total = increment_fee_balance(&env, &token, amount)?;
+            bump_instance(&env);
+            Ok(total)
+        })
+    }
+
+    /// Claims accrued protocol fees for `token` without ever touching active user reserves (#1075).
+    pub fn claim_protocol_fees(
+        env: Env,
+        caller: Address,
+        token: Address,
+        to: Address,
+        amount: i128,
+    ) -> Result<i128, Error> {
+        assert_not_paused(&env)?;
+        caller.require_auth();
+        let owner = get_owner(&env).ok_or(Error::NotInitialized)?;
+        if caller != owner {
+            return Err(Error::NotAuthorized);
+        }
+        non_reentrant!(&env, {
+            let remaining = claim_fee_balance(&env, &token, amount)?;
+            let client = token::Client::new(&env, &token);
+            let vault_addr = env.current_contract_address();
+            if client.balance(&vault_addr) < amount {
+                return Err(Error::InsufficientVaultLiquidity);
+            }
+            client.transfer(&vault_addr, &to, &amount);
+            bump_instance(&env);
+            Ok(remaining)
+        })
+    }
+
+    /// Returns cumulative unclaimed protocol fees accrued for `token` (#1075).
+    pub fn protocol_fee_balance(env: Env, token: Address) -> i128 {
+        get_fee_balance(&env, &token)
     }
 }

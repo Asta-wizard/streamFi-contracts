@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { estimateFee, FeeEstimate } from './estimateFee';
 
-const FEE_DEBOUNCE_MS = 500;
+const FEE_DEBOUNCE_MS = 300;
 
 const DEFAULT_RPC_URL = 'https://soroban-testnet.stellar.org';
 
@@ -21,17 +21,18 @@ export function useFeeEstimate({
   const [estimate, setEstimate] = useState<FeeEstimate | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (!enabled || !factoryAddress || !senderAddress) {
       setEstimate(null);
+      setError(null);
+      // An aborted request never clears its own loading flag.
+      setLoading(false);
       return;
     }
 
-    abortRef.current?.abort();
+    // Aborted by the cleanup below, so a superseded response is discarded.
     const controller = new AbortController();
-    abortRef.current = controller;
 
     const timeout = setTimeout(async () => {
       setLoading(true);
@@ -48,6 +49,7 @@ export function useFeeEstimate({
         }
       } catch (e) {
         if (!controller.signal.aborted) {
+          setEstimate(null);
           setError(e instanceof Error ? e.message : 'Failed to estimate fee');
         }
       } finally {

@@ -1948,6 +1948,7 @@ fn test_vault_withdrawal_event_includes_previous_and_new_balance() {
             previous_balance: 1_000,
             new_balance: 600,
             timestamp: s.env.ledger().timestamp(),
+            new_total_reserved: 600,
         }
     );
 }
@@ -1974,8 +1975,217 @@ fn deposit_token_emits_vault_deposit_event() {
             from: s.owner.clone(),
             amount: 250,
             timestamp: s.env.ledger().timestamp(),
+            new_total_reserved: 250,
         }
     );
+}
+
+#[test]
+fn vault_events_report_running_reserve_total_across_accounts() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+
+    s.client.deposit_token(&s.owner, &s.token.address, &300);
+    s.client.deposit_token(&operator, &s.token.address, &200);
+    let (_, _, data) = s.env.events().all().last().unwrap();
+    let deposit: events::VaultDeposit = data.try_into_val(&s.env).unwrap();
+    assert_eq!(deposit.amount, 200);
+    assert_eq!(deposit.new_total_reserved, 500);
+
+    let recipient = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &recipient, &50);
+    let (_, _, data) = s.env.events().all().last().unwrap();
+    let release: events::VaultWithdrawal = data.try_into_val(&s.env).unwrap();
+    assert_eq!(release.amount, 50);
+    assert_eq!(release.new_total_reserved, 450);
+    // Monitors can check solvency straight from the event.
+    assert!(release.new_balance >= release.new_total_reserved);
+}
+
+// ── Reserve TTL renewal on deposit and partial release ──────────────────────
+
+fn persistent_ttl(s: &Setup, key: &storage::DataKey) -> u32 {
+    use soroban_sdk::testutils::storage::Persistent as _;
+    s.env.as_contract(&s.client.address, || {
+        s.env.storage().persistent().get_ttl(key)
+    })
+}
+
+fn age_past_renewal_threshold(s: &Setup) {
+    let step = drip_common::ttl::EXTEND_TTL_LEDGERS - drip_common::ttl::MIN_TTL_LEDGERS + 1;
+    s.env.ledger().with_mut(|l| l.sequence_number += step);
+}
+
+#[test]
+fn deposit_and_partial_release_renew_every_reserve_key_for_the_token() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    s.client
+        .set_token_max_limit(&s.owner, &s.token.address, &900_000);
+    s.client
+        .set_token_min_deposit(&s.owner, &s.token.address, &10);
+
+    // The operator's reserve is never touched again below.
+    s.client.deposit_token(&operator, &s.token.address, &400);
+
+    let idle_reserve =
+        storage::DataKey::TokenAccountBalance(s.token.address.clone(), operator.clone());
+    let max_key = storage::DataKey::TokenMaxLimit(s.token.address.clone());
+    let min_key = storage::DataKey::TokenMinDeposit(s.token.address.clone());
+    let full = drip_common::ttl::EXTEND_TTL_LEDGERS;
+
+    age_past_renewal_threshold(&s);
+    assert!(persistent_ttl(&s, &idle_reserve) < drip_common::ttl::MIN_TTL_LEDGERS);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    assert_eq!(persistent_ttl(&s, &idle_reserve), full);
+    assert_eq!(persistent_ttl(&s, &max_key), full);
+    assert_eq!(persistent_ttl(&s, &min_key), full);
+
+    age_past_renewal_threshold(&s);
+    assert!(persistent_ttl(&s, &idle_reserve) < drip_common::ttl::MIN_TTL_LEDGERS);
+    let recipient = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &recipient, &40);
+    assert_eq!(persistent_ttl(&s, &idle_reserve), full);
+    assert_eq!(persistent_ttl(&s, &max_key), full);
+    assert_eq!(persistent_ttl(&s, &min_key), full);
+}
+
+#[test]
+fn reserve_ttl_renewal_ignores_other_tokens() {
+    let s = Setup::new(1_000_000);
+    let admin = Address::generate(&s.env);
+    let other_token = s.env.register_stellar_asset_contract_v2(admin).address();
+    token::StellarAssetClient::new(&s.env, &other_token).mint(&s.owner, &1_000);
+    s.client.approve_token(&s.owner, &other_token, &true);
+    s.client.deposit_token(&s.owner, &other_token, &100);
+    let other_reserve = storage::DataKey::TokenAccountBalance(other_token.clone(), s.owner.clone());
+
+    age_past_renewal_threshold(&s);
+    let before = persistent_ttl(&s, &other_reserve);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    assert_eq!(persistent_ttl(&s, &other_reserve), before);
+}
+
+// ── Emergency sweep never touches tracked reserves ─────────────────────────
+
+fn sweep_setup() -> (Setup, Address, Address) {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &1_000);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    let admin = Address::generate(&s.env);
+    s.client.set_emergency_admin(&s.owner, &admin);
+    (s, operator, admin)
+}
+
+fn reserve_of(s: &Setup, account: &Address) -> i128 {
+    s.client
+        .get_token_account_balance(&s.token.address, account)
+}
+
+#[test]
+fn emergency_sweep_takes_only_stray_tokens_and_leaves_reserves_intact() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &700);
+    s.client.deposit_token(&operator, &s.token.address, &300);
+
+    // Tokens sent straight to the vault are not owed to anyone.
+    s.token.transfer(&s.user, &s.client.address, &250);
+
+    let recipient = Address::generate(&s.env);
+    let swept = s
+        .client
+        .emergency_sweep(&admin, &s.token.address, &recipient);
+    assert_eq!(swept, 250);
+    assert_eq!(s.token.balance(&recipient), 250);
+    assert_eq!(s.token.balance(&s.client.address), 1_000);
+    assert_eq!(reserve_of(&s, &s.owner), 700);
+    assert_eq!(reserve_of(&s, &operator), 300);
+
+    // Every reserved token can still be released in full afterwards.
+    let payee = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &payee, &300);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &payee, &700);
+    assert_eq!(s.token.balance(&payee), 1_000);
+    assert_eq!(s.token.balance(&s.client.address), 0);
+}
+
+#[test]
+fn emergency_sweep_of_a_single_stray_token_is_exact() {
+    let (s, _operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &500);
+    s.token.transfer(&s.user, &s.client.address, &1);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .emergency_sweep(&admin, &s.token.address, &recipient),
+        1
+    );
+    assert_eq!(s.token.balance(&s.client.address), 500);
+    assert_eq!(reserve_of(&s, &s.owner), 500);
+}
+
+#[test]
+fn emergency_sweep_refuses_when_balance_equals_reserves() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &600);
+    s.client.deposit_token(&operator, &s.token.address, &400);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+    assert_eq!(s.token.balance(&s.client.address), 1_000);
+    assert_eq!(s.token.balance(&recipient), 0);
+}
+
+#[test]
+fn repeated_emergency_sweep_cannot_drain_reserves() {
+    let (s, operator, admin) = sweep_setup();
+    s.client.deposit_token(&s.owner, &s.token.address, &800);
+    s.client.deposit_token(&operator, &s.token.address, &200);
+    s.token.transfer(&s.user, &s.client.address, &90);
+
+    let recipient = Address::generate(&s.env);
+    assert_eq!(
+        s.client
+            .emergency_sweep(&admin, &s.token.address, &recipient),
+        90
+    );
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+
+    // A partial release shrinks reserves and the balance together, so
+    // there is still nothing to sweep.
+    let payee = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&operator, &s.token.address, &payee, &120);
+    assert_eq!(
+        s.client
+            .try_emergency_sweep(&admin, &s.token.address, &recipient),
+        Err(Ok(Error::NothingToSweep))
+    );
+    assert_eq!(s.token.balance(&s.client.address), 880);
+    assert_eq!(reserve_of(&s, &s.owner), 800);
+    assert_eq!(reserve_of(&s, &operator), 80);
+    assert_eq!(s.token.balance(&recipient), 90);
 }
 
 // ── Issue #759: Persistent storage TTL extension on balance updates ─────────
@@ -2338,4 +2548,267 @@ fn vault_balance_reconciliation_emergency_drain_consistency() {
     assert_eq!(s.client.balance(), Some(300));
     assert_eq!(s.token.balance(&s.client.address), 300);
     assert_eq!(s.token.balance(&recipient), 100);
+}
+
+// ── Solvency view and multi-token isolation ─────────────────────────────────
+
+/// Registers a second SAC token, approves it in the vault and mints `amount`
+/// to each of `holders`.
+fn second_token(s: &Setup, holders: &[&Address], amount: i128) -> token::Client<'static> {
+    let admin = Address::generate(&s.env);
+    let addr = s.env.register_stellar_asset_contract_v2(admin).address();
+    let minter = token::StellarAssetClient::new(&s.env, &addr);
+    for holder in holders {
+        minter.mint(holder, &amount);
+    }
+    s.client.approve_token(&s.owner, &addr, &true);
+    let env: &'static Env = std::boxed::Box::leak(std::boxed::Box::new(s.env.clone()));
+    token::Client::new(env, &addr)
+}
+
+#[test]
+fn check_solvency_reports_balance_and_tracked_liabilities() {
+    let s = Setup::new(1_000_000);
+    assert_eq!(s.client.check_solvency(&s.token.address), (0, 0));
+
+    s.client.deposit_token(&s.owner, &s.token.address, &400);
+    assert_eq!(s.client.check_solvency(&s.token.address), (400, 400));
+
+    // A direct transfer raises the balance but not the requirement: surplus.
+    s.token.transfer(&s.user, &s.client.address, &50);
+    let (actual, required) = s.client.check_solvency(&s.token.address);
+    assert_eq!((actual, required), (450, 400));
+    assert!(actual >= required);
+
+    // Withdrawals lower both sides together.
+    let to = Address::generate(&s.env);
+    s.client
+        .withdraw_token(&s.owner, &s.token.address, &to, &150);
+    assert_eq!(s.client.check_solvency(&s.token.address), (300, 250));
+}
+
+#[test]
+fn check_solvency_flags_a_shortfall() {
+    let s = Setup::new(1_000_000);
+    s.client.deposit_token(&s.owner, &s.token.address, &500);
+
+    // Simulate tokens leaving the vault without the books being updated.
+    let drain = Address::generate(&s.env);
+    s.env.as_contract(&s.client.address, || {
+        token::Client::new(&s.env, &s.token.address).transfer(&s.client.address, &drain, &200);
+    });
+
+    let (actual, required) = s.client.check_solvency(&s.token.address);
+    assert_eq!((actual, required), (300, 500));
+    assert!(actual < required);
+}
+
+#[test]
+fn check_solvency_is_read_only() {
+    let s = Setup::new(1_000_000);
+    s.client.deposit_token(&s.owner, &s.token.address, &100);
+    let events_before = s.env.events().all().len();
+    s.client.check_solvency(&s.token.address);
+    assert_eq!(s.env.events().all().len(), events_before);
+    assert_eq!(s.client.token_vault_balance(&s.token.address), 100);
+    assert_eq!(
+        s.client
+            .get_token_account_balance(&s.token.address, &s.owner),
+        100
+    );
+}
+
+#[test]
+fn multi_token_balances_stay_isolated_across_interleaved_operations() {
+    let s = Setup::new(1_000_000);
+    let operator = Address::generate(&s.env);
+    s.client.set_operator(&s.owner, &operator);
+    s.client.set_operator_withdraw_limit(&s.owner, &1_000);
+    token::StellarAssetClient::new(&s.env, &s.token.address).mint(&operator, &10_000);
+    let b = second_token(&s, &[&s.owner, &operator], 10_000);
+    let a = &s.token;
+    let to = Address::generate(&s.env);
+
+    // Interleave deposits and releases across both tokens and both accounts.
+    s.client.deposit_token(&s.owner, &a.address, &300);
+    s.client.deposit_token(&s.owner, &b.address, &700);
+    s.client.deposit_token(&operator, &b.address, &200);
+    s.client.withdraw_token(&s.owner, &a.address, &to, &100);
+    s.client.deposit_token(&operator, &a.address, &50);
+    s.client.withdraw_token(&operator, &b.address, &to, &150);
+    s.client.deposit_token(&s.owner, &a.address, &25);
+
+    // Token A: owner 300 - 100 + 25 = 225, operator 50.
+    assert_eq!(
+        s.client.get_token_account_balance(&a.address, &s.owner),
+        225
+    );
+    assert_eq!(
+        s.client.get_token_account_balance(&a.address, &operator),
+        50
+    );
+    assert_eq!(
+        s.client.get_depositor_token_balance(&s.owner, &a.address),
+        225
+    );
+    assert_eq!(s.client.token_vault_balance(&a.address), 275);
+    assert_eq!(s.client.check_solvency(&a.address), (275, 275));
+
+    // Token B: owner 700, operator 200 - 150 = 50.
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &s.owner),
+        700
+    );
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &operator),
+        50
+    );
+    assert_eq!(
+        s.client.get_depositor_token_balance(&operator, &b.address),
+        50
+    );
+    assert_eq!(s.client.token_vault_balance(&b.address), 750);
+    assert_eq!(s.client.check_solvency(&b.address), (750, 750));
+
+    // The recipient got exactly the released amounts of each token.
+    assert_eq!(a.balance(&to), 100);
+    assert_eq!(b.balance(&to), 150);
+}
+
+#[test]
+fn releasing_one_token_never_touches_another_tokens_books() {
+    let s = Setup::new(1_000_000);
+    let b = second_token(&s, &[&s.owner], 10_000);
+    let a = &s.token;
+    s.client.deposit_token(&s.owner, &a.address, &500);
+    s.client.deposit_token(&s.owner, &b.address, &500);
+
+    let to = Address::generate(&s.env);
+    s.client.withdraw_token(&s.owner, &a.address, &to, &500);
+
+    assert_eq!(s.client.get_token_account_balance(&a.address, &s.owner), 0);
+    assert_eq!(s.client.check_solvency(&a.address), (0, 0));
+    assert_eq!(
+        s.client.get_token_account_balance(&b.address, &s.owner),
+        500
+    );
+    assert_eq!(s.client.check_solvency(&b.address), (500, 500));
+
+    // A surplus in one token is not usable as backing for the other.
+    a.transfer(&s.owner, &s.client.address, &1_000);
+    assert_eq!(s.client.check_solvency(&a.address), (1_000, 0));
+    assert_eq!(s.client.check_solvency(&b.address), (500, 500));
+#[test]
+fn protocol_fee_balance_is_isolated_from_user_reserves() {
+    let s = Setup::new(1_000_000);
+    let treasury = Address::generate(&s.env);
+    let stream = Address::generate(&s.env);
+
+    s.client.authorize_stream(&s.owner, &stream);
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &500);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+    assert_eq!(s.client.protocol_fee_balance(&s.token.address), 0);
+
+    // Accrue 75 in protocol fees separately from the 500 user stream reserve.
+    let total_fees = s
+        .client
+        .accrue_protocol_fee(&stream, &s.token.address, &s.user, &75);
+    assert_eq!(total_fees, 75);
+    assert_eq!(s.client.protocol_fee_balance(&s.token.address), 75);
+
+    // Attempting to claim more than accrued fees fails and cannot touch user reserves.
+    assert_eq!(
+        s.client
+            .try_claim_protocol_fees(&s.owner, &s.token.address, &treasury, &76),
+        Err(Ok(Error::InsufficientVaultBalance))
+    );
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+
+    // Claiming 50 succeeds and leaves 25 in fees and 500 untouched in stream reserve.
+    let remaining_fees = s
+        .client
+        .claim_protocol_fees(&s.owner, &s.token.address, &treasury, &50);
+    assert_eq!(remaining_fees, 25);
+    assert_eq!(s.token.balance(&treasury), 50);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 500);
+}
+
+#[test]
+fn authorized_stream_allowlist_and_stream_reserves_enforced() {
+    let s = Setup::new(1_000_000);
+    let stream = Address::generate(&s.env);
+    let rogue_stream = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    assert!(!s.client.is_stream_authorized(&stream));
+    assert_eq!(
+        s.client
+            .try_reserve_for_stream(&rogue_stream, &s.token.address, &s.user, &100),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    s.client.authorize_stream(&s.owner, &stream);
+    assert!(s.client.is_stream_authorized(&stream));
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &300);
+
+    // Unregistered stream cannot withdraw.
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&rogue_stream, &s.token.address, &recipient, &100),
+        Err(Ok(Error::NotAuthorized))
+    );
+
+    // Authorized stream can withdraw up to its own reserve.
+    let rem = s
+        .client
+        .stream_withdraw(&stream, &s.token.address, &recipient, &120);
+    assert_eq!(rem, 180);
+    assert_eq!(s.token.balance(&recipient), 120);
+    assert_eq!(s.client.stream_reserve(&stream, &s.token.address), 180);
+
+    // Revoking stream blocks subsequent withdrawals.
+    s.client.revoke_stream(&s.owner, &stream);
+    assert!(!s.client.is_stream_authorized(&stream));
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&stream, &s.token.address, &recipient, &10),
+        Err(Ok(Error::NotAuthorized))
+    );
+}
+
+#[test]
+fn reentrancy_lock_blocks_nested_stream_withdraw_and_clears_after_transfer() {
+    let s = Setup::new(1_000_000);
+    let stream = Address::generate(&s.env);
+    let recipient = Address::generate(&s.env);
+
+    s.client.authorize_stream(&s.owner, &stream);
+    s.client
+        .reserve_for_stream(&stream, &s.token.address, &s.user, &200);
+
+    // Simulate an active reentrancy lock held in temporary storage.
+    s.env.as_contract(&s.client.address, || {
+        storage::set_reentrancy_lock(&s.env);
+    });
+    assert_eq!(
+        s.client
+            .try_stream_withdraw(&stream, &s.token.address, &recipient, &50),
+        Err(Ok(Error::ReentrancyDetected))
+    );
+
+    // Once released, withdrawal succeeds and leaves the lock cleared.
+    s.env.as_contract(&s.client.address, || {
+        storage::remove_reentrancy_lock(&s.env);
+    });
+    assert_eq!(
+        s.client
+            .stream_withdraw(&stream, &s.token.address, &recipient, &50),
+        150
+    );
+    let locked = s
+        .env
+        .as_contract(&s.client.address, || storage::is_reentrancy_locked(&s.env));
+    assert!(!locked);
 }

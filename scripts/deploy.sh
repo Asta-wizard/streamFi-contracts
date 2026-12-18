@@ -13,7 +13,15 @@
 #   - Rust + wasm32-unknown-unknown target
 #   - For testnet/mainnet: funded identity set up with `stellar keys generate`
 #
+# --dry-run runs the pre-flight checks, builds, and prints the deployment plan
+# without sending a transaction or writing .contract-ids/.
+#
 # Env vars (optional):
+#   STELLAR_ACCOUNT    — identity name or secret key that signs and pays.
+#                         Defaults to "alice" on local, "dev" otherwise.
+#   STELLAR_RPC_URL    — custom RPC endpoint; requires
+#   STELLAR_NETWORK_PASSPHRASE to be set too. Mainnet has no built-in RPC, so
+#                         set both (or configure a "mainnet" network).
 #   TOKEN_ADDRESS      — SAC contract ID TokenVault should manage.
 #                         Defaults to the native XLM SAC for $NETWORK.
 #   TOKEN_VAULT_MAX_LIMIT — TokenVault's per-account deposit ceiling (stroops).
@@ -64,19 +72,20 @@ set -euo pipefail
 DRY_RUN=false
 NETWORK=""
 
+usage() {
+  echo "Usage: $0 [local|testnet|mainnet] [--dry-run]" >&2
+  exit 2
+}
+
+# Unknown arguments abort: a mistyped --dry-run must never start a real deploy.
 for arg in "$@"; do
   case "$arg" in
-    --dry-run)
-      DRY_RUN=true
-      ;;
+    --dry-run) DRY_RUN=true ;;
     local|testnet|mainnet)
+      [[ -z "$NETWORK" ]] || usage
       NETWORK="$arg"
       ;;
-    *)
-      if [[ -z "$NETWORK" ]]; then
-        NETWORK="$arg"
-      fi
-      ;;
+    *) usage ;;
   esac
 done
 
@@ -85,8 +94,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT_DIR="$ROOT_DIR/.contract-ids"
 IDS_FILE="$OUT_DIR/$NETWORK.json"
-
-mkdir -p "$OUT_DIR"
 
 # ── Deploy state (persisted per network, #663) ──────────────────────────────
 # Every successful step writes .contract-ids/$NETWORK.json, so a partial run
@@ -121,7 +128,7 @@ initialize_contract() {
   shift 2
   set +e
   local out rc
-  out=$(stellar contract invoke --network "$NETWORK" $IDENTITY "$@" 2>&1)
+  out=$(stellar contract invoke --network "$NETWORK" "$@" 2>&1)
   rc=$?
   set -e
   if (( rc == 0 )); then
@@ -137,14 +144,84 @@ initialize_contract() {
   fi
 }
 
+# ── Pre-flight (#1134) ────────────────────────────────────────────────────────
+# Everything that can be verified without sending a transaction is verified
+# here, so a bad environment fails before the first upload rather than halfway
+# through. All problems are collected and reported together.
+preflight() {
+  local errors=() tool address existing_net expected_passphrase health
+
+  for tool in stellar cargo jq; do
+    command -v "$tool" >/dev/null 2>&1 || errors+=("'$tool' is not installed or not on PATH")
+  done
+
+  case "$NETWORK" in
+    local)   expected_passphrase="Standalone Network ; February 2017" ;;
+    testnet) expected_passphrase="Test SDF Network ; September 2015" ;;
+    mainnet) expected_passphrase="Public Global Stellar Network ; September 2015" ;;
+  esac
+
+  # These env vars override the RPC chosen by --network, so they must agree
+  # with the requested network.
+  if [[ -n "${STELLAR_RPC_URL:-}" && -z "${STELLAR_NETWORK_PASSPHRASE:-}" ]] ||
+     [[ -z "${STELLAR_RPC_URL:-}" && -n "${STELLAR_NETWORK_PASSPHRASE:-}" ]]; then
+    errors+=("set both STELLAR_RPC_URL and STELLAR_NETWORK_PASSPHRASE, or neither")
+  elif [[ -n "${STELLAR_NETWORK_PASSPHRASE:-}" && "$STELLAR_NETWORK_PASSPHRASE" != "$expected_passphrase" ]]; then
+    errors+=("STELLAR_NETWORK_PASSPHRASE does not belong to '$NETWORK'")
+  fi
+  if [[ -n "${RPC_URL:-}" && -z "${STELLAR_RPC_URL:-}" ]]; then
+    errors+=("RPC_URL is ignored by the Stellar CLI; use STELLAR_RPC_URL")
+  fi
+
+  if [[ -n "${TOKEN_ADDRESS:-}" && ! "$TOKEN_ADDRESS" =~ ^C[A-Z2-7]{55}$ ]]; then
+    errors+=("TOKEN_ADDRESS is not a contract ID (C…)")
+  fi
+  if [[ -n "${TOKEN_VAULT_MAX_LIMIT:-}" && ! "$TOKEN_VAULT_MAX_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
+    errors+=("TOKEN_VAULT_MAX_LIMIT must be a positive integer")
+  fi
+
+  if [[ -f "$IDS_FILE" ]] && command -v jq >/dev/null 2>&1; then
+    if ! existing_net=$(state_get network 2>/dev/null); then
+      errors+=("$IDS_FILE is not valid JSON")
+    elif [[ -n "$existing_net" && "$existing_net" != "$NETWORK" ]]; then
+      errors+=("$IDS_FILE belongs to network '$existing_net', not '$NETWORK'")
+    fi
+  fi
+
+  if command -v stellar >/dev/null 2>&1; then
+    # The value may be a secret key, so it is never printed.
+    if [[ "$SOURCE_ACCOUNT" =~ ^[GM][A-Z2-7]{55,68}$ ]]; then
+      errors+=("STELLAR_ACCOUNT is a public key, which cannot sign; use an identity name or secret key")
+    elif address=$(stellar keys address "$SOURCE_ACCOUNT" 2>/dev/null); then
+      AUTHORITY="$address"
+    elif [[ "$NETWORK" != "local" || "$SOURCE_ACCOUNT" != "alice" ]]; then
+      errors+=("source account not found: set STELLAR_ACCOUNT or run 'stellar keys generate dev --network $NETWORK --fund'")
+    fi
+
+    if ! health=$(stellar network health --network "$NETWORK" 2>&1); then
+      errors+=("RPC for '$NETWORK' is not usable: ${health##*$'\n'}")
+    fi
+  fi
+
+  if (( ${#errors[@]} )); then
+    echo "❌  Pre-flight failed; nothing was deployed:" >&2
+    printf '    - %s\n' "${errors[@]}" >&2
+    exit 1
+  fi
+  echo "✅  Pre-flight checks passed."
+}
+
 # ── Identity ──────────────────────────────────────────────────────────────────
+# Exported so every `stellar` command signs with it without putting a secret
+# key on the command line.
 if [[ "$NETWORK" == "local" ]]; then
-  IDENTITY="--source alice"
-  # Ensure a local identity exists
-  stellar keys generate alice --network local 2>/dev/null || true
+  SOURCE_ACCOUNT="${STELLAR_ACCOUNT:-alice}"
 else
-  IDENTITY="--source dev"
+  SOURCE_ACCOUNT="${STELLAR_ACCOUNT:-dev}"
 fi
+export STELLAR_ACCOUNT="$SOURCE_ACCOUNT"
+AUTHORITY=""
+preflight
 
 echo "🔨  Building contracts (release)…"
 cd "$ROOT_DIR"
@@ -152,44 +229,52 @@ cargo build --target wasm32-unknown-unknown --release --quiet
 
 WASM_DIR="$ROOT_DIR/target/wasm32-unknown-unknown/release"
 
-# ── Dry-run simulation mode (Issue #689) ───────────────────────────────────────
+# ── Dry run (#689, #1134) ─────────────────────────────────────────────────────
 if [[ "$DRY_RUN" == "true" ]]; then
-  echo "🔍  Running in --dry-run simulation mode…"
-  
-  echo "  1. Validating WASM binary artifacts exist in $WASM_DIR:"
-  for wasm in drip_stream.wasm drip_factory.wasm drip_governor.wasm drip_oracle.wasm drip_batch_processor.wasm token_vault.wasm; do
-    if [[ -f "$WASM_DIR/$wasm" ]]; then
-      size=$(wc -c < "$WASM_DIR/$wasm" | tr -d ' ')
-      echo "     ✓ $wasm exists ($size bytes)"
+  echo "🔍  Dry run: no transaction is sent and no state is written."
+  for wasm in drip_stream drip_factory drip_governor drip_oracle drip_batch_processor token_vault; do
+    [[ -f "$WASM_DIR/$wasm.wasm" ]] || { echo "❌  $WASM_DIR/$wasm.wasm not found." >&2; exit 1; }
+  done
+  echo "    Network: $NETWORK"
+  echo "    Deployer: ${AUTHORITY:-the 'alice' identity, generated on the real run}"
+  # <label> <state key that marks the step as done>
+  while read -r label key; do
+    if state_has "$key"; then
+      echo "    skip  $label (already recorded)"
     else
-      echo "     ❌ $wasm not found! Run cargo build first." >&2
-      exit 1
+      echo "    run   $label"
     fi
-  done
-
-  echo "  2. Checking deployer identity and balance on $NETWORK:"
-  DEPLOYER_ADDR=$(stellar keys address dev 2>/dev/null || stellar keys address alice 2>/dev/null || echo "G_UNKNOWN_DEPLOYER")
-  echo "     Deployer address: $DEPLOYER_ADDR"
-  
-  echo "  3. Simulating salt derivations and deployment plans:"
-  for i in 1 2 3; do
-    salt_preview=$(echo -n "$i" | shasum -a 256 | cut -d ' ' -f 1)
-    echo "     Stream ID $i -> salt: $salt_preview"
-  done
-  
-  echo ""
-  echo "✅  Dry-run simulation complete! All checks passed without broadcasting transactions."
+  done <<'PLAN'
+upload-DripStream streamWasmHash
+upload-DripFactory factoryWasmHash
+upload-DripGovernor governorWasmHash
+upload-TwapOracle oracleWasmHash
+upload-BatchTransferProcessor batchProcessorWasmHash
+upload-TokenVault tokenVaultWasmHash
+deploy-DripGovernor governor
+deploy-DripFactory factory
+deploy-TwapOracle oracle
+deploy-BatchTransferProcessor batchProcessor
+deploy-TokenVault tokenVault
+initialize-DripGovernor governorInitialized
+initialize-DripFactory factoryInitialized
+initialize-TwapOracle oracleInitialized
+initialize-BatchTransferProcessor batchProcessorInitialized
+initialize-TokenVault tokenVaultInitialized
+PLAN
   exit 0
 fi
+
+if [[ "$NETWORK" == "local" && -z "$AUTHORITY" ]]; then
+  stellar keys generate alice --network local
+  AUTHORITY=$(stellar keys address alice)
+fi
+
+mkdir -p "$OUT_DIR"
 
 # ── Resume detection (#663) ───────────────────────────────────────────────────
 if [[ -f "$IDS_FILE" ]]; then
   EXISTING_NET=$(state_get network)
-  if [[ -n "$EXISTING_NET" && "$EXISTING_NET" != "$NETWORK" ]]; then
-    echo "❌  $IDS_FILE belongs to network '$EXISTING_NET' but '$NETWORK' was requested." >&2
-    echo "    Refusing to reuse IDs across networks. Use a separate file per network." >&2
-    exit 1
-  fi
   # Old state files (pre-resume-support) have no `network` key; adopt the
   # requested network rather than refusing to resume them.
   if [[ -z "$EXISTING_NET" ]]; then
@@ -209,7 +294,7 @@ STREAM_WASM_HASH=$(state_get streamWasmHash)
 if [[ -z "$STREAM_WASM_HASH" ]]; then
   STREAM_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/drip_stream.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set streamWasmHash "$STREAM_WASM_HASH"
 fi
@@ -220,7 +305,7 @@ FACTORY_WASM_HASH=$(state_get factoryWasmHash)
 if [[ -z "$FACTORY_WASM_HASH" ]]; then
   FACTORY_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/drip_factory.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set factoryWasmHash "$FACTORY_WASM_HASH"
 fi
@@ -230,7 +315,7 @@ GOVERNOR_WASM_HASH=$(state_get governorWasmHash)
 if [[ -z "$GOVERNOR_WASM_HASH" ]]; then
   GOVERNOR_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/drip_governor.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set governorWasmHash "$GOVERNOR_WASM_HASH"
 fi
@@ -240,7 +325,7 @@ ORACLE_WASM_HASH=$(state_get oracleWasmHash)
 if [[ -z "$ORACLE_WASM_HASH" ]]; then
   ORACLE_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/drip_oracle.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set oracleWasmHash "$ORACLE_WASM_HASH"
 fi
@@ -250,7 +335,7 @@ BATCH_PROCESSOR_WASM_HASH=$(state_get batchProcessorWasmHash)
 if [[ -z "$BATCH_PROCESSOR_WASM_HASH" ]]; then
   BATCH_PROCESSOR_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/drip_batch_processor.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set batchProcessorWasmHash "$BATCH_PROCESSOR_WASM_HASH"
 fi
@@ -260,20 +345,18 @@ TOKEN_VAULT_WASM_HASH=$(state_get tokenVaultWasmHash)
 if [[ -z "$TOKEN_VAULT_WASM_HASH" ]]; then
   TOKEN_VAULT_WASM_HASH=$(stellar contract upload \
     --wasm "$WASM_DIR/token_vault.wasm" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set tokenVaultWasmHash "$TOKEN_VAULT_WASM_HASH"
 fi
 
 # ── Deploy contracts ──────────────────────────────────────────────────────────
-AUTHORITY=$(stellar keys address dev 2>/dev/null || stellar keys address alice)
-
 echo "🚀  Deploying DripGovernor…"
 GOVERNOR_ID=$(state_get governor)
 if [[ -z "$GOVERNOR_ID" ]]; then
   GOVERNOR_ID=$(stellar contract deploy \
     --wasm-hash "$GOVERNOR_WASM_HASH" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set governor "$GOVERNOR_ID"
 fi
@@ -284,7 +367,7 @@ FACTORY_ID=$(state_get factory)
 if [[ -z "$FACTORY_ID" ]]; then
   FACTORY_ID=$(stellar contract deploy \
     --wasm-hash "$FACTORY_WASM_HASH" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set factory "$FACTORY_ID"
 fi
@@ -295,7 +378,7 @@ ORACLE_ID=$(state_get oracle)
 if [[ -z "$ORACLE_ID" ]]; then
   ORACLE_ID=$(stellar contract deploy \
     --wasm-hash "$ORACLE_WASM_HASH" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set oracle "$ORACLE_ID"
 fi
@@ -306,7 +389,7 @@ BATCH_PROCESSOR_ID=$(state_get batchProcessor)
 if [[ -z "$BATCH_PROCESSOR_ID" ]]; then
   BATCH_PROCESSOR_ID=$(stellar contract deploy \
     --wasm-hash "$BATCH_PROCESSOR_WASM_HASH" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set batchProcessor "$BATCH_PROCESSOR_ID"
 fi
@@ -317,7 +400,7 @@ TOKEN_VAULT_ID=$(state_get tokenVault)
 if [[ -z "$TOKEN_VAULT_ID" ]]; then
   TOKEN_VAULT_ID=$(stellar contract deploy \
     --wasm-hash "$TOKEN_VAULT_WASM_HASH" \
-    --network "$NETWORK" $IDENTITY \
+    --network "$NETWORK" \
     --quiet)
   state_set tokenVault "$TOKEN_VAULT_ID"
 fi

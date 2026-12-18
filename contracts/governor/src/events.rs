@@ -1,6 +1,31 @@
-use soroban_sdk::{symbol_short, Address, BytesN, Env, String, Symbol};
+use soroban_sdk::{contracttype, symbol_short, Address, BytesN, Env, String, Symbol};
 
 use crate::Role;
+
+/// Structured payload emitted when a vote is cast, including updated tally snapshots.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VoteCastEvent {
+    pub voter: Address,
+    pub proposal_id: u64,
+    pub support: bool,
+    pub weight: u64,
+    pub for_votes: u64,
+    pub against_votes: u64,
+    pub abstain_votes: u64,
+    pub rationale: Option<String>,
+}
+
+/// Structured payload emitted when a proposal is executed, including final tally snapshots.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProposalExecutedEvent {
+    pub executor: Address,
+    pub proposal_id: u64,
+    pub for_votes: u64,
+    pub against_votes: u64,
+    pub abstain_votes: u64,
+}
 
 pub fn initialized(
     env: &Env,
@@ -169,17 +194,56 @@ pub fn upgraded(env: &Env, caller: &Address, upgraded_at: u64) {
         .publish((symbol_short!("upgraded"), caller.clone()), upgraded_at);
 }
 
-/// Emitted when a vote is cast on a proposal with an optional rationale/IPFS CID string (Issue #718).
+/// Emitted when a vote is cast on a proposal with weight, updated tallies, and optional rationale.
+#[allow(clippy::too_many_arguments)]
 pub fn vote_cast(
     env: &Env,
     voter: &Address,
     proposal_id: u64,
     support: bool,
+    weight: u64,
+    for_votes: u64,
+    against_votes: u64,
+    abstain_votes: u64,
     rationale: Option<soroban_sdk::String>,
 ) {
+    let payload = VoteCastEvent {
+        voter: voter.clone(),
+        proposal_id,
+        support,
+        weight,
+        for_votes,
+        against_votes,
+        abstain_votes,
+        rationale,
+    };
+    env.events()
+        .publish((symbol_short!("vote"), voter.clone(), proposal_id), payload);
+}
+
+/// Emitted when a proposal is executed, recording the executor and final tally snapshot.
+pub fn proposal_executed(
+    env: &Env,
+    executor: &Address,
+    proposal_id: u64,
+    for_votes: u64,
+    against_votes: u64,
+    abstain_votes: u64,
+) {
+    let payload = ProposalExecutedEvent {
+        executor: executor.clone(),
+        proposal_id,
+        for_votes,
+        against_votes,
+        abstain_votes,
+    };
     env.events().publish(
-        (symbol_short!("vote"), voter.clone(), proposal_id),
-        (support, rationale),
+        (
+            Symbol::new(env, "proposal_executed"),
+            executor.clone(),
+            proposal_id,
+        ),
+        payload,
     );
 }
 

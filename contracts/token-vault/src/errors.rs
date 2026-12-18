@@ -72,4 +72,13 @@ pub enum Error {
     /// The caller is not an authorized vault operator (#954). Distinct from `NotAuthorized`,
     /// which covers owner-only calls.
     UnauthorizedOperator = 211,
+    /// Tracked stream and depositor reserves for a token exceed what the vault
+    /// holds, so the operation would dip into reserved funds. An accounting
+    /// mismatch, distinct from `InsufficientVaultBalance` and
+    /// `InsufficientVaultLiquidity`.
+    InsufficientVaultReserve = 212,
+    /// The calling stream is not authorized to draw on this vault reserve. An
+    /// auth failure, distinct from the owner check in `NotAuthorized` and the
+    /// operator check in `UnauthorizedOperator`.
+    UnauthorizedStream = 213,
 }
