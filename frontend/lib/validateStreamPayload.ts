@@ -1,3 +1,5 @@
+import { StrKey } from '@stellar/stellar-sdk/base';
+
 /**
  * Payload for creating a stream.
  *
@@ -15,13 +17,10 @@ export interface StreamPayload {
   amount: string;
   /** Positive integer in token base units per second, decimal string (i128). */
   ratePerSecond: string;
+  /** Token contract address (`C...`). Validated only when provided. */
+  token?: string;
 }
 
-// `G...` classic account addresses and `C...` Soroban contract addresses are
-// both valid `Address` recipients on-chain — the contracts don't forbid a
-// stream paying out to a contract (a treasury, a splitter, etc.) — so both
-// must be accepted here.
-const STELLAR_ADDRESS_RE = /^[GC][A-Z2-7]{55}$/;
 /** Canonical positive integer: no sign, no decimal point, no exponent, no leading zeros. */
 const POSITIVE_INT_RE = /^[1-9]\d*$/;
 
@@ -43,11 +42,24 @@ export function parsePositiveInt(value: string | undefined): bigint | null {
   return BigInt(value);
 }
 
+/**
+ * `G...` accounts and `C...` contracts are both valid `Address` recipients
+ * on-chain (a treasury, a splitter, etc.). StrKey verifies the version byte and
+ * CRC16 checksum, so a mistyped character is rejected rather than submitted.
+ */
+function isRecipientAddress(value: string): boolean {
+  return StrKey.isValidEd25519PublicKey(value) || StrKey.isValidContract(value);
+}
+
 export function validateStreamPayload(payload: Partial<StreamPayload>): ValidationResult {
   const errors: string[] = [];
 
-  if (!payload.recipient || !STELLAR_ADDRESS_RE.test(payload.recipient)) {
+  if (!payload.recipient || !isRecipientAddress(payload.recipient)) {
     errors.push('Recipient must be a valid Stellar address: a public account (starts with G) or a contract address (starts with C), 56 characters.');
+  }
+
+  if (payload.token !== undefined && !StrKey.isValidContract(payload.token)) {
+    errors.push('Token must be a valid Stellar contract address (starts with C, 56 characters).');
   }
 
   const amount = parsePositiveInt(payload.amount);
